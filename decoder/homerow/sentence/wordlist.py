@@ -197,7 +197,8 @@ class Expect:
             P = Q / (1 + r)[:, None]
         m = (P * self.SP).sum(1)
         P = P * self.KEEP + (self.lam * m)[:, None] * self.VF
-        return (mx.log(mx.maximum(P, 1e-30)), m)
+        out = mx.log(mx.maximum(P, 1e-30))
+        return (out.astype(LP.dtype) if LP.dtype != mx.float32 else out, m)
 
     def next(self, LP, m, LR, nodes, at):
         child, mass, first = (self.child, self.mass, self.child[0])

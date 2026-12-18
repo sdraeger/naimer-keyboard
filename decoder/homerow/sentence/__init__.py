@@ -751,7 +751,7 @@ def open_engine():
         _model_file(folder, f)
     from homerow.sentence import live as L, search as S, memory as M, model, rows as R
     import mlx.core as mx
-    mx.set_cache_limit(int(os.environ.get('HOMEROW_SENT_CACHE_MB') or 1024) << 20)
+    mx.set_cache_limit(int(os.environ.get('HOMEROW_SENT_CACHE_MB') or 128) << 20)
     w, tok = model.load(folder)
     enc = lambda s: tok.encode(s, add_special_tokens=False).ids
     first = getattr(model, 'first_token', None)

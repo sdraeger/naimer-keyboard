@@ -715,10 +715,9 @@ def run_next_reply(dec, req, finals=None):
     return {'id': rid, 'changes': changes}
 
 def between(fd, last):
-    end = last + POLL_MS / 1000
-    while time.monotonic() < end:
-        if select.select([fd], [], [], 0)[0]:
-            return
+    wait = last + POLL_MS / 1000 - time.monotonic()
+    if wait > 0:
+        select.select([fd], [], [], wait)
 
 def serve(dec, proto, fd=0, finals=None):
     buf = b''
