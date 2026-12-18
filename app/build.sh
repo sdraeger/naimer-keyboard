@@ -13,6 +13,7 @@ APP="build/Naimer Keyboard.app"
 command -v swiftc >/dev/null 2>&1 || { echo "error: swiftc not found; install the Xcode command line tools: xcode-select --install" >&2; exit 1; }
 rm -rf build
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
+if [[ -f Resources/AppIcon.icns ]]; then cp Resources/AppIcon.icns "$APP/Contents/Resources/AppIcon.icns"; fi
 swiftc -O -swift-version 5 -target arm64-apple-macos14.0 -module-name NaimerKeyboard \
   Sources/Core/*.swift Sources/Tap/*.swift Sources/App/*.swift \
   -framework Cocoa -framework Carbon -framework ApplicationServices -o "$APP/Contents/MacOS/Naimer Keyboard"

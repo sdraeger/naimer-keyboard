@@ -20,6 +20,8 @@ naimer-keyboard learning on | off        learn from your typing, or stop it and 
 naimer-keyboard learning delete          delete everything it learned from your typing
 naimer-keyboard screen-text on | off     read, or stop reading, the text shown above the box you type in (on by default)
 naimer-keyboard layout qwerty | norman   the layout your fingers type on (QWERTY by default)
+naimer-keyboard model [name | default]   show installed models, or switch the active model
+naimer-keyboard unload                   unload the model from memory while keeping the menu bar app running
 naimer-keyboard logs                     where the logs are, and their newest lines
 naimer-keyboard quit                     quit it until your next login and free the memory its model uses
 naimer-keyboard uninstall                remove the keyboard and everything it kept
@@ -128,6 +130,31 @@ for line in sys.stdin:
                            restart_app; say "Layout: $2" ;;
             *) usage; exit 2 ;;
         esac ;;
+    model)
+        case "${2:-}" in
+            "")
+                active=$(defaults read "$BUNDLE_ID" model 2>/dev/null || echo default)
+                say "Active model: $active"
+                if [[ -d $SUPPORT/models ]]; then
+                    say "Installed models in $SUPPORT/models:"
+                    for d in "$SUPPORT"/models/*; do
+                        [[ -f $d/config.json ]] || continue
+                        say "  $(basename "$d") ($(du -sh "$d" | cut -f1 | tr -d ' '))"
+                    done
+                fi ;;
+            default)
+                defaults delete "$BUNDLE_ID" model 2>/dev/null || true
+                restart_app; say "Model: default" ;;
+            *)
+                if [[ -f $SUPPORT/models/$2/config.json || -f $2/config.json ]]; then
+                    defaults write "$BUNDLE_ID" model "$2"
+                    restart_app; say "Model: $2"
+                else
+                    die "model not found: $2 (look in $SUPPORT/models)"
+                fi ;;
+        esac ;;
+    unload)
+        if app_running; then "$EXE" --unload >/dev/null 2>&1 || true; say "Model unloaded from memory"; else say "not running"; fi ;;
     logs)
         say "Logs: $LOGS"
         for f in "$LOGS"/app.log "$LOGS"/update.log; do

@@ -31,7 +31,7 @@ if CommandLine.arguments.count >= 3 && CommandLine.arguments[1] == "--decoder-pr
     becomeDecoder(Array(CommandLine.arguments.dropFirst(2)))
 }
 
-let commands: Set<String> = ["--toggle", "--on", "--off", "--status", "--quit", "--permission", "--request-access"]
+let commands: Set<String> = ["--toggle", "--on", "--off", "--status", "--unload", "--quit", "--permission", "--request-access"]
 let args = Array(CommandLine.arguments.dropFirst())
 
 func runCommand(_ cmd: String) -> Int32 {

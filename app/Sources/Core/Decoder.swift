@@ -111,6 +111,7 @@ final class ServerDecoder: DecoderClient {
         var python: String
         var repo: String
         var decoder: String
+        var modelPath: String? = nil
     }
 
     private(set) var config: Config
@@ -218,10 +219,14 @@ final class ServerDecoder: DecoderClient {
         let folder = Self.runtimeFolder(repo: config.repo)
         let fp = Self.fingerprint(config, folder: folder)
         p.currentDirectoryURL = URL(fileURLWithPath: folder)
-        p.environment = [
+        var env = [
             "HOME": NSHomeDirectory(), "PATH": "/usr/bin:/bin:/usr/sbin:/sbin", "LANG": "en_US.UTF-8",
             "PYTHONDONTWRITEBYTECODE": "1", "PYTHONUNBUFFERED": "1",
         ]
+        if let modelPath = config.modelPath, !modelPath.isEmpty {
+            env["HOMEROW_SENT_MODEL"] = modelPath
+        }
+        p.environment = env
         let inPipe = Pipe(), outPipe = Pipe(), errPipe = Pipe()
         p.standardInput = inPipe
         p.standardOutput = outPipe
@@ -293,7 +298,7 @@ final class ServerDecoder: DecoderClient {
             let inode = (a[.systemFileNumber] as? NSNumber)?.int64Value ?? -1
             return "\(size):\(time):\(inode)"
         }
-        return [c.python, c.decoder, folder, stat(folder + "/settings.env"), stat(folder + "/homerow/server.py")]
+        return [c.python, c.decoder, c.modelPath ?? "", folder, stat(folder + "/settings.env"), stat(folder + "/homerow/server.py")]
             .joined(separator: "|")
     }
 

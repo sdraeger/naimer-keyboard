@@ -1,21 +1,36 @@
-// The running app: the on/off state, the menu bar item shown while on, and the key engine.
+// The running app: menu bar controller, on/off state, idle model unloading, login item, updates, and key engine.
 import Cocoa
 
 final class AppDelegate: NSObject, NSApplicationDelegate {
     private var port: CFMessagePort?
-    private var statusItem: NSStatusItem?
+    private var statusMenu: StatusMenu?
+    private let keymapPanel = KeymapPanel()
     private var engine: Engine?
     private var waitingForTrust: Timer?
+    private var idleUnloadTimer: Timer?
     private var unlockObserver: NSObjectProtocol?
     private(set) var isOn = false
+    private var isLoading = false
     private var toggle: DoubleTap?
+    private var checkingUpdates = false
+    private var termSource: DispatchSourceSignal?
+    private var trustWatch: Timer?
+    static let trustEvery: TimeInterval = 2
+    static let defaultIdleUnloadSeconds: TimeInterval = 300
+    var onTrustLost: (() -> Void)?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
-        UserDefaults.standard.register(defaults: ["layout": "qwerty", "decoder": "sent", "holdPinMs": 200,
-                                                  "maxRewriteChars": 96, "rewriteWords": 4, "slips": true,
-                                                  "chatNames": true, "wordDeleteByField": true])
+        UserDefaults.standard.register(defaults: [
+            "layout": "qwerty", "decoder": "sent", "holdPinMs": 200,
+            "maxRewriteChars": 96, "rewriteWords": 4, "slips": true,
+            "chatNames": true, "wordDeleteByField": true, "autoUnloadIdle": true,
+            "autoUnloadSeconds": Self.defaultIdleUnloadSeconds,
+        ])
         port = Control.serve { [weak self] cmd in self?.command(cmd) ?? "off" }
         Log.event("app-started", [("trusted", Permission.trusted ? 1 : 0)])
+
+        statusMenu = StatusMenu(actions: makeMenuActions())
+
         let t = DoubleTap { [weak self] in
             guard let self else { return }
             self.setOn(!self.isOn)
@@ -23,19 +38,69 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         t.start()
         toggle = t
         onTrustLost = { [weak self] in self?.toggle?.start() }
+
         let term = DispatchSource.makeSignalSource(signal: SIGTERM, queue: .main)
         signal(SIGTERM, SIG_IGN)
         term.setEventHandler { [weak self] in self?.quit() }
         term.resume()
         termSource = term
     }
-    private var termSource: DispatchSourceSignal?
+
+    private func makeMenuActions() -> StatusMenu.Actions {
+        StatusMenu.Actions(
+            snapshot: { [weak self] in self?.snapshot() ?? StatusMenu.Snapshot(
+                isOn: false, isLoading: false, trusted: false, decoderRunning: false,
+                decoderMemoryMB: nil, lastDecodeMs: nil, activeModelName: "Default Model", keymapOpen: false) },
+            toggleKeyboard: { [weak self] in
+                guard let self else { return }
+                self.setOn(!self.isOn)
+            },
+            requestAccessibility: { [weak self] in self?.openAccessibilitySettings() },
+            toggleKeymap: { [weak self] in self?.keymapPanel.toggle() },
+            selectModel: { [weak self] model in self?.selectModel(model) },
+            selectLayout: { [weak self] layout in self?.selectLayout(layout) },
+            setLearning: { [weak self] on in self?.setLearning(on) },
+            clearLearnedData: { [weak self] in self?.clearLearnedData() },
+            setReadAbove: { [weak self] on in self?.setEngineBool(key: "readAbove", value: on) },
+            setSlips: { [weak self] on in self?.setEngineBool(key: "slips", value: on) },
+            setAutoUnload: { [weak self] on in self?.setAutoUnload(on) },
+            setAutoUpdates: { [weak self] on in self?.setAutoUpdates(on) },
+            setStartAtLogin: { [weak self] on in self?.setStartAtLogin(on) },
+            unloadModel: { [weak self] in self?.unloadModel() },
+            restartDecoder: { [weak self] in self?.restartDecoder() },
+            checkForUpdates: { [weak self] in self?.checkForUpdates() },
+            openLogs: { Self.openLogs() },
+            openSupportFolder: { Self.openSupportFolder() },
+            quit: { [weak self] in self?.quit() }
+        )
+    }
+
+    private func snapshot() -> StatusMenu.Snapshot {
+        let memMB = engine?.decoderPid.flatMap { Memory.process($0)?.footprintMB }
+        return StatusMenu.Snapshot(
+            isOn: isOn,
+            isLoading: isLoading,
+            trusted: Permission.trusted,
+            decoderRunning: engine?.decoderRunning ?? false,
+            decoderMemoryMB: memMB,
+            lastDecodeMs: engine?.lastDecodeMs,
+            activeModelName: StatusMenu.activeModelDisplayName(),
+            keymapOpen: keymapPanel.isVisible
+        )
+    }
+
+    private func refreshMenuIcon() {
+        statusMenu?.updateIcon(for: snapshot())
+    }
 
     private func command(_ cmd: String) -> String {
         switch cmd {
         case "--on": setOn(true)
         case "--off": setOn(false)
         case "--toggle": setOn(!isOn)
+        case "--unload":
+            unloadModel()
+            return "off"
         case "--quit":
             DispatchQueue.main.async { self.quit() }
             return "off"
@@ -52,9 +117,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private func setOn(_ on: Bool) {
         guard on != isOn else { return }
         if on {
+            cancelIdleUnload()
             guard Permission.trusted else {
                 Log.event("on-refused-not-trusted")
                 waitForTrust()
+                refreshMenuIcon()
                 return
             }
             let e = engine ?? Engine()
@@ -67,7 +134,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             }
             e.onModel = { [weak self] up in
                 guard let self, self.isOn else { return }
-                self.showLoading(!up)
+                self.isLoading = !up
+                self.refreshMenuIcon()
             }
             e.onTrustLost = { [weak self] in self?.trustLost() }
             guard e.start() else {
@@ -77,8 +145,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             }
             stopRetry()
             isOn = true
-            showItem(true)
-            showLoading(!e.modelUp)
+            isLoading = !e.modelUp
+            refreshMenuIcon()
             trustWatch = Timer.scheduledTimer(withTimeInterval: Self.trustEvery, repeats: true) { [weak self] _ in
                 guard let self, self.isOn, !Permission.trusted else { return }
                 self.trustLost()
@@ -92,9 +160,230 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             stopRetry()
             engine?.stop()
             isOn = false
-            showItem(false)
+            isLoading = false
+            refreshMenuIcon()
+            scheduleIdleUnloadIfNeeded()
             Log.event("off")
         }
+    }
+
+    private func scheduleIdleUnloadIfNeeded() {
+        cancelIdleUnload()
+        let d = UserDefaults.standard
+        let enabled = d.object(forKey: "autoUnloadIdle") == nil || d.bool(forKey: "autoUnloadIdle")
+        guard enabled, engine?.decoderRunning == true else { return }
+        let secs = max(30, d.double(forKey: "autoUnloadSeconds"))
+        idleUnloadTimer = Timer.scheduledTimer(withTimeInterval: secs, repeats: false) { [weak self] _ in
+            guard let self, !self.isOn else { return }
+            self.engine?.shutdown()
+            self.idleUnloadTimer = nil
+            self.refreshMenuIcon()
+            Log.event("decoder-unloaded-idle")
+        }
+    }
+
+    private func cancelIdleUnload() {
+        idleUnloadTimer?.invalidate()
+        idleUnloadTimer = nil
+    }
+
+    private func unloadModel() {
+        cancelIdleUnload()
+        if isOn { setOn(false) }
+        cancelIdleUnload()
+        engine?.shutdown()
+        refreshMenuIcon()
+        Log.event("decoder-unloaded-manual")
+    }
+
+    private func restartDecoder() {
+        let wasOn = isOn
+        if wasOn {
+            isLoading = true
+            refreshMenuIcon()
+            engine?.restartDecoder()
+        } else {
+            engine?.shutdown()
+            refreshMenuIcon()
+        }
+    }
+
+    private func selectModel(_ name: String?) {
+        let d = UserDefaults.standard
+        if let name, !name.isEmpty {
+            d.set(name, forKey: "model")
+        } else {
+            d.removeObject(forKey: "model")
+        }
+        d.synchronize()
+        if isOn {
+            isLoading = true
+            refreshMenuIcon()
+            engine?.restartDecoder()
+        } else {
+            engine?.shutdown()
+            refreshMenuIcon()
+        }
+        Log.event("model-selected")
+    }
+
+    private func selectLayout(_ layout: String) {
+        let normalized = layout == "norman" ? "norman" : "qwerty"
+        let support = StatusMenu.supportDir
+        try? FileManager.default.createDirectory(atPath: support, withIntermediateDirectories: true)
+        try? (normalized + "\n").write(toFile: support + "/layout", atomically: true, encoding: .utf8)
+        UserDefaults.standard.set(normalized, forKey: "layout")
+        UserDefaults.standard.synchronize()
+        relaunchApp(reEnable: isOn)
+    }
+
+    private func setLearning(_ on: Bool) {
+        let fm = FileManager.default
+        let flag = StatusMenu.supportDir + "/learning-off"
+        if on {
+            try? fm.removeItem(atPath: flag)
+        } else {
+            try? fm.createDirectory(atPath: StatusMenu.supportDir, withIntermediateDirectories: true)
+            fm.createFile(atPath: flag, contents: nil)
+        }
+        restartDecoder()
+    }
+
+    private func clearLearnedData() {
+        let lines = StatusMenu.learnedLineCount()
+        let alert = NSAlert()
+        alert.messageText = "Clear Learned Typing Data?"
+        alert.informativeText = "This deletes \(lines) saved lines and personalized slip rates from your Mac. This cannot be undone."
+        alert.alertStyle = .warning
+        alert.addButton(withTitle: "Clear Data")
+        alert.addButton(withTitle: "Cancel")
+        NSApp.activate(ignoringOtherApps: true)
+        guard alert.runModal() == .alertFirstButtonReturn else { return }
+
+        let wasOn = isOn
+        if wasOn { setOn(false) }
+        cancelIdleUnload()
+        engine?.shutdown()
+
+        let fm = FileManager.default
+        let support = StatusMenu.supportDir
+        for f in ["typed.jsonl", "typed.jsonl.tmp", "typed-earlier.txt", "typed-recent.txt",
+                  "typed-prompt.txt", "typed-chat.txt", "typed-email.txt", "typed-search.txt",
+                  "slips.json", "slips.json.tmp"] {
+            try? fm.removeItem(atPath: support + "/" + f)
+        }
+        if wasOn { setOn(true) }
+        refreshMenuIcon()
+        Banner.show("Learned data cleared", "Typing history removed from this Mac", seconds: 2.0)
+    }
+
+    private func setEngineBool(key: String, value: Bool) {
+        UserDefaults.standard.set(value, forKey: key)
+        UserDefaults.standard.synchronize()
+        let wasOn = isOn
+        if wasOn { setOn(false) }
+        cancelIdleUnload()
+        engine?.shutdown()
+        engine = nil
+        if wasOn { setOn(true) }
+        refreshMenuIcon()
+    }
+
+    private func setAutoUnload(_ on: Bool) {
+        UserDefaults.standard.set(on, forKey: "autoUnloadIdle")
+        UserDefaults.standard.synchronize()
+        if on && !isOn { scheduleIdleUnloadIfNeeded() } else { cancelIdleUnload() }
+    }
+
+    private func setAutoUpdates(_ on: Bool) {
+        let fm = FileManager.default
+        let flag = StatusMenu.supportDir + "/updates-off"
+        let uid = getuid()
+        if on {
+            try? fm.removeItem(atPath: flag)
+            Self.writeUpdateLaunchAgent()
+            Self.runLaunchctl(["bootstrap", "gui/\(uid)", StatusMenu.updateAgentPath])
+        } else {
+            try? fm.createDirectory(atPath: StatusMenu.supportDir, withIntermediateDirectories: true)
+            fm.createFile(atPath: flag, contents: nil)
+            Self.runLaunchctl(["bootout", "gui/\(uid)/com.jacknaimer.naimer-keyboard.update"])
+            try? fm.removeItem(atPath: StatusMenu.updateAgentPath)
+        }
+    }
+
+    private func setStartAtLogin(_ on: Bool) {
+        let uid = getuid()
+        if on {
+            Self.writeAppLaunchAgent()
+            Self.runLaunchctl(["enable", "gui/\(uid)/com.jacknaimer.naimer-keyboard"])
+        } else {
+            // Remove the plist and disable the service without booting out the currently running process.
+            try? FileManager.default.removeItem(atPath: StatusMenu.launchAgentPath)
+            Self.runLaunchctl(["disable", "gui/\(uid)/com.jacknaimer.naimer-keyboard"])
+        }
+    }
+
+    private func openAccessibilitySettings() {
+        _ = Permission.request()
+        if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility") {
+            NSWorkspace.shared.open(url)
+        }
+    }
+
+    private func checkForUpdates() {
+        guard !checkingUpdates else { return }
+        checkingUpdates = true
+        let current = StatusMenu.currentVersion()
+        DispatchQueue.global(qos: .utility).async { [weak self] in
+            let latest = Self.fetchLatestReleaseTag()
+            DispatchQueue.main.async {
+                guard let self else { return }
+                self.checkingUpdates = false
+                self.presentUpdateResult(current: current, latest: latest)
+            }
+        }
+    }
+
+    private func presentUpdateResult(current: String, latest: String?) {
+        NSApp.activate(ignoringOtherApps: true)
+        let alert = NSAlert()
+        guard let latest else {
+            alert.messageText = "Could Not Check for Updates"
+            alert.informativeText = "Unable to reach GitHub releases. Check your internet connection and try again."
+            alert.alertStyle = .informational
+            alert.addButton(withTitle: "OK")
+            alert.runModal()
+            return
+        }
+        let latestNum = latest.hasPrefix("v") ? String(latest.dropFirst()) : latest
+        if Self.isNewerVersion(latestNum, than: current) {
+            alert.messageText = "Update Available: Naimer Keyboard \(latest)"
+            alert.informativeText = "You are currently running v\(current). Would you like to install \(latest) now?"
+            alert.alertStyle = .informational
+            alert.addButton(withTitle: "Install Update")
+            alert.addButton(withTitle: "Later")
+            if alert.runModal() == .alertFirstButtonReturn {
+                Self.runUpdateScript()
+            }
+        } else {
+            alert.messageText = "Naimer Keyboard is Up to Date"
+            alert.informativeText = "You are running the latest version (v\(current))."
+            alert.alertStyle = .informational
+            alert.addButton(withTitle: "OK")
+            alert.runModal()
+        }
+    }
+
+    private func relaunchApp(reEnable: Bool) {
+        let exe = Bundle.main.executablePath ?? CommandLine.arguments[0]
+        let p = Process()
+        p.executableURL = URL(fileURLWithPath: "/bin/sh")
+        let script = reEnable
+            ? "sleep 0.4; /usr/bin/open -g \"$1\"; sleep 0.6; \"$2\" --on"
+            : "sleep 0.4; /usr/bin/open -g \"$1\""
+        p.arguments = ["-c", script, "_", Bundle.main.bundleURL.path, exe]
+        try? p.run()
+        quit()
     }
 
     private func waitForTrust() {
@@ -136,34 +425,146 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         Banner.show("Naimer Keyboard is off", "it no longer has the Accessibility permission")
         onTrustLost?()
     }
-    private var trustWatch: Timer?
-    static let trustEvery: TimeInterval = 2
-    var onTrustLost: (() -> Void)?
-
-    private func showLoading(_ loading: Bool) {
-        statusItem?.button?.title = loading ? "N…" : "N"
-        statusItem?.button?.toolTip = loading ? "Naimer Keyboard is on: its model is loading" : "Naimer Keyboard is on"
-    }
-
-    private func showItem(_ show: Bool) {
-        if show {
-            guard statusItem == nil else { return }
-            let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
-            item.button?.title = "N"
-            item.button?.font = NSFont.menuBarFont(ofSize: 0)
-            item.button?.toolTip = "Naimer Keyboard is on"
-            statusItem = item
-        } else if let item = statusItem {
-            NSStatusBar.system.removeStatusItem(item)
-            statusItem = nil
-        }
-    }
 
     private func quit() {
+        cancelIdleUnload()
+        keymapPanel.hide()
         engine?.stop()
         engine?.shutdown()
         Log.event("quit")
         Log.drain()
         exit(0)
+    }
+
+    // MARK: - System Helpers
+
+    private static func xmlEscape(_ s: String) -> String {
+        s.replacingOccurrences(of: "&", with: "&amp;")
+            .replacingOccurrences(of: "<", with: "&lt;")
+            .replacingOccurrences(of: ">", with: "&gt;")
+    }
+
+    private static func writeAppLaunchAgent() {
+        let fm = FileManager.default
+        let dir = (StatusMenu.launchAgentPath as NSString).deletingLastPathComponent
+        try? fm.createDirectory(atPath: dir, withIntermediateDirectories: true)
+        try? fm.createDirectory(atPath: StatusMenu.logsDir, withIntermediateDirectories: true)
+        let exe = Bundle.main.executablePath ?? ("~/Applications/Naimer Keyboard.app/Contents/MacOS/Naimer Keyboard" as NSString).expandingTildeInPath
+        let plist = """
+        <?xml version="1.0" encoding="UTF-8"?>
+        <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+        <plist version="1.0">
+        <dict>
+        \t<key>Label</key><string>com.jacknaimer.naimer-keyboard</string>
+        \t<key>AssociatedBundleIdentifiers</key><string>com.jacknaimer.naimer-keyboard</string>
+        \t<key>ProgramArguments</key><array><string>\(xmlEscape(exe))</string></array>
+        \t<key>RunAtLoad</key><true/>
+        \t<key>KeepAlive</key><dict><key>SuccessfulExit</key><false/></dict>
+        \t<key>ProcessType</key><string>Interactive</string>
+        \t<key>StandardErrorPath</key><string>\(xmlEscape(StatusMenu.logsDir + "/app-errors.log"))</string>
+        </dict>
+        </plist>
+        """
+        try? plist.write(toFile: StatusMenu.launchAgentPath, atomically: true, encoding: .utf8)
+    }
+
+    private static func writeUpdateLaunchAgent() {
+        let fm = FileManager.default
+        let dir = (StatusMenu.updateAgentPath as NSString).deletingLastPathComponent
+        try? fm.createDirectory(atPath: dir, withIntermediateDirectories: true)
+        try? fm.createDirectory(atPath: StatusMenu.logsDir, withIntermediateDirectories: true)
+        let script = StatusMenu.supportDir + "/rt/current/scripts/update.sh"
+        let plist = """
+        <?xml version="1.0" encoding="UTF-8"?>
+        <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+        <plist version="1.0">
+        <dict>
+        \t<key>Label</key><string>com.jacknaimer.naimer-keyboard.update</string>
+        \t<key>AssociatedBundleIdentifiers</key><string>com.jacknaimer.naimer-keyboard</string>
+        \t<key>ProgramArguments</key><array><string>/bin/bash</string><string>\(xmlEscape(script))</string></array>
+        \t<key>StartInterval</key><integer>3600</integer>
+        \t<key>RunAtLoad</key><true/>
+        \t<key>ProcessType</key><string>Background</string>
+        \t<key>LowPriorityIO</key><true/>
+        \t<key>StandardOutPath</key><string>\(xmlEscape(StatusMenu.logsDir + "/update.log"))</string>
+        \t<key>StandardErrorPath</key><string>\(xmlEscape(StatusMenu.logsDir + "/update.log"))</string>
+        </dict>
+        </plist>
+        """
+        try? plist.write(toFile: StatusMenu.updateAgentPath, atomically: true, encoding: .utf8)
+    }
+
+    private static func runLaunchctl(_ args: [String]) {
+        let p = Process()
+        p.executableURL = URL(fileURLWithPath: "/bin/launchctl")
+        p.arguments = args
+        p.standardOutput = FileHandle.nullDevice
+        p.standardError = FileHandle.nullDevice
+        try? p.run()
+        p.waitUntilExit()
+    }
+
+    private static func fetchLatestReleaseTag() -> String? {
+        let p = Process()
+        p.executableURL = URL(fileURLWithPath: "/usr/bin/curl")
+        p.arguments = ["-fsS", "--no-location", "--max-time", "10", "-o", "/dev/null", "-w", "%{redirect_url}",
+                       "https://github.com/jackn11/naimer-keyboard/releases/latest"]
+        let out = Pipe()
+        p.standardOutput = out
+        p.standardError = FileHandle.nullDevice
+        do {
+            try p.run()
+            p.waitUntilExit()
+        } catch {
+            return nil
+        }
+        guard p.terminationStatus == 0 else { return nil }
+        let url = String(decoding: out.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let range = url.range(of: "/releases/tag/") else { return nil }
+        let tag = String(url[range.upperBound...])
+        return tag.hasPrefix("v") ? tag : nil
+    }
+
+    private static func isNewerVersion(_ a: String, than b: String) -> Bool {
+        let pa = a.split(separator: ".").compactMap { Int($0) }
+        let pb = b.split(separator: ".").compactMap { Int($0) }
+        guard !pa.isEmpty, !pb.isEmpty else { return false }
+        for i in 0..<max(pa.count, pb.count) {
+            let x = i < pa.count ? pa[i] : 0
+            let y = i < pb.count ? pb[i] : 0
+            if x != y { return x > y }
+        }
+        return false
+    }
+
+    private static func runUpdateScript() {
+        let cli = StatusMenu.supportDir + "/rt/current/scripts/naimer-keyboard"
+        guard FileManager.default.isExecutableFile(atPath: cli) else {
+            if let url = URL(string: "https://github.com/jackn11/naimer-keyboard/releases/latest") {
+                NSWorkspace.shared.open(url)
+            }
+            return
+        }
+        let p = Process()
+        p.executableURL = URL(fileURLWithPath: "/bin/bash")
+        p.arguments = [cli, "update"]
+        p.standardOutput = FileHandle.nullDevice
+        p.standardError = FileHandle.nullDevice
+        try? p.run()
+        Banner.show("Updating Naimer Keyboard", "The update is installing in the background", seconds: 3.0)
+    }
+
+    private static func openLogs() {
+        let logFile = StatusMenu.logsDir + "/app.log"
+        if FileManager.default.fileExists(atPath: logFile) {
+            NSWorkspace.shared.open(URL(fileURLWithPath: logFile))
+        } else {
+            NSWorkspace.shared.selectFile(nil, inFileViewerRootedAtPath: StatusMenu.logsDir)
+        }
+    }
+
+    private static func openSupportFolder() {
+        NSWorkspace.shared.selectFile(nil, inFileViewerRootedAtPath: StatusMenu.supportDir)
     }
 }

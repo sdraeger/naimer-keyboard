@@ -148,10 +148,6 @@ final class Engine {
 
     init() {
         let d = UserDefaults.standard
-        let info = Bundle.main.infoDictionary ?? [:]
-        func setting(_ key: String, _ infoKey: String, _ fallback: String) -> String {
-            d.string(forKey: key) ?? (info[infoKey] as? String) ?? fallback
-        }
         decoder = ServerDecoder(config: Engine.decoderConfig())
         var s = TypistSettings()
         let k = d.integer(forKey: "rewriteWords")
@@ -343,16 +339,26 @@ final class Engine {
     }
 
     var isRunning: Bool { tap != nil }
+    var decoderRunning: Bool { decoder.isRunning }
+    var decoderPid: Int32? { decoder.pid }
+    var lastDecodeMs: Double? { decoder.lastDecodeMs }
 
     static func decoderConfig() -> ServerDecoder.Config {
-        let d = UserDefaults.standard
-        let info = Bundle.main.infoDictionary ?? [:]
-        func setting(_ key: String, _ infoKey: String, _ fallback: String) -> String {
-            d.string(forKey: key) ?? (info[infoKey] as? String) ?? fallback
+        let support = ("~/Library/Application Support/Naimer Keyboard" as NSString).expandingTildeInPath
+        let python = support + "/venv/bin/python"
+        var modelPath: String? = nil
+        if let chosen = UserDefaults.standard.string(forKey: "model"), !chosen.isEmpty {
+            let candidate = chosen.hasPrefix("/") ? chosen : support + "/models/" + chosen
+            if FileManager.default.fileExists(atPath: candidate + "/config.json") {
+                modelPath = candidate
+            }
         }
-        let python = ("~/Library/Application Support/Naimer Keyboard/venv/bin/python" as NSString).expandingTildeInPath
-        let repo = ("~/Library/Application Support/Naimer Keyboard" as NSString).expandingTildeInPath
-        return .init(python: python, repo: repo, decoder: "sent")
+        return .init(python: python, repo: support, decoder: "sent", modelPath: modelPath)
+    }
+
+    func restartDecoder() {
+        decoder.stop()
+        _ = decoder.ensure(Engine.decoderConfig())
     }
 
     func shutdown() {
