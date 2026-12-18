@@ -1,0 +1,166 @@
+<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8"><title>Naimer Keyboard practice</title>
+<style>
+body{font-family:-apple-system,system-ui,sans-serif;max-width:720px;margin:2rem auto;padding:0 1rem;color:#222;background:#fff}
+@media (prefers-color-scheme:dark){body{color:#eee;background:#1a1a1a}.col span.home{background:#333!important}}
+h1{font-size:20px;font-weight:600;margin:0 0 4px}
+p.sub{font-size:13px;color:#888;margin:0 0 16px}
+.row{display:flex;flex-wrap:wrap;gap:6px;margin-bottom:10px;align-items:center}
+.row b{font-size:12px;font-weight:500;color:#888;width:60px}
+button{font:inherit;font-size:13px;padding:6px 10px;border:1px solid #8886;border-radius:8px;background:none;color:inherit;cursor:pointer}
+button.on{background:#8883}
+#pad{border:1px solid #8886;border-radius:12px;padding:1.25rem;cursor:text;margin-top:12px}
+#pad:focus{outline:none;border-color:#378ADD}
+.top{display:flex;justify-content:space-between;gap:12px;font-size:13px;color:#888}
+#about{font-size:13px;color:#888;margin-top:8px;min-height:18px}
+#word{font-family:ui-monospace,monospace;font-size:30px;letter-spacing:4px;margin:1rem 0 .25rem;text-align:center;line-height:1.5;word-break:break-word}
+#word.long{font-size:22px;letter-spacing:2px}
+.sp{color:#8886}
+.kb{display:grid;grid-template-columns:repeat(10,1fr);gap:4px;margin:1rem 0}
+.col{display:flex;flex-direction:column;gap:3px;border-radius:8px;padding:4px;border:1px solid #8884}
+.col span{font-family:ui-monospace,monospace;font-size:13px;text-align:center;color:#888}
+.col span.home{color:inherit;font-weight:600;background:#eee;border-radius:4px}
+.col.off{opacity:.3}
+.col.hint{border-color:#378ADD;background:#378ADD22}
+.col.bad{border-color:#E24B4A;background:#E24B4A22}
+label,#last{font-size:13px;color:#888}
+#last{font-family:ui-monospace,monospace;margin-top:8px}
+#result{font-size:15px;text-align:center;min-height:22px}
+</style></head><body>
+<h1>Naimer Keyboard practice</h1>
+<p class="sub">Switch Naimer off first (double-tap right Option), then click the box below and type with the ten home-row keys.</p>
+<div class="row"><b>Layout</b><span id="layouts"></span></div>
+<div class="row"><b>Drill</b><span id="stages" style="display:flex;flex-wrap:wrap;gap:6px;flex:1"></span></div>
+<div id="about"></div>
+<div id="pad" tabindex="0">
+  <div class="top"><span id="status">Click here, then type</span><span id="stats"></span></div>
+  <div id="word"></div>
+  <div id="result"></div>
+  <div class="kb" id="kb"></div>
+  <label><input type="checkbox" id="hints" checked> Highlight the right key before I press it</label>
+  <div id="last">Last key: none</div>
+</div>
+<script>
+// Columns match app/Sources/Core/Keys.swift (qwertyColumns, normanColumns), in physical key order a s d f g h j k l ;
+const LAYOUTS={
+  qwerty:{name:"QWERTY",home:["a","s","d","f","g","h","j","k","l",";"],cols:["qaz","wsx","edc","rfv","tgb","yhn","ujm","ik,","ol.","p;/'"]},
+  norman:{name:"Norman",home:["a","s","e","t","g","y","n","i","o","h"],cols:["qaz","wsx","dec","ftv","kgb","jyp","unm","ri,","lo.",";h/'"]}};
+const CODES=["KeyA","KeyS","KeyD","KeyF","KeyG","KeyH","KeyJ","KeyK","KeyL","Semicolon"];
+const WORDS=("the be to of and a in that have it for not on with he as you do at this but his by from they we say her she or an will my one all would there their what so up out if about who get which go me when make can like time no just him know take people into year your good some could them see other than then now look only come its over think also back after use two how our work first well way even new want because any these give day most us is was are been has had were said did made find long down call may part over sound place little round man boy old tell very form three small set put end does another large must big such turn here why ask went men read need land different home move try kind hand picture again change off play spell air away animal house point page letter mother answer found study still learn should world high every near add food between own below country plant last school father keep tree never start city earth eye light thought head under story saw left few while along might close something seem next hard open example begin life always those both paper together got group often run important until children side feet car mile night walk white sea began grow took river four carry state once book hear stop without second later miss idea enough eat face watch far real almost let above girl sometimes mountain cut young talk soon list song being leave family body music color stand sun question fish area mark dog horse birds problem complete room knew since ever piece told usually friends easy heard order red door sure become top ship across today during short better best however low hours black whole remember early waves reached listen wind rock space covered fast several hold himself toward five step morning passed true hundred against pattern table north slowly money map farm pulled draw voice seen cold cried plan notice south sing war ground fall king town unit figure certain field travel wood fire upon done english road half ten fly gave box finally wait correct oh quickly person became shown minutes strong verb stars front feel fact inches street decided contain course surface produce building ocean class note nothing rest carefully scientists inside wheels stay green known island week less machine base ago stood plane system behind ran round boat game force brought understand warm common bring explain dry though language shape deep thousands yes clear equation yet government filled heat full hot check object am rule among noun power cannot able six size dark ball material special heavy fine pair circle include built "+
+ "west fade card ward tea bad cast safe vast grab drew star dress craft great test wear case data after "+
+ "only pink join moon oil holy lion hook milk puppy loop junk opinion hum monk lily kilo hill pool mill noon "+
+ "iron hour pour poor norm horn rhino union onion minor humor hurry lumpy jump hymn roll polo rumor pony limo plum plump yum yup oily prior unroll "+
+ "desk task stack seat east gate sad text taste tax fax wax kept")
+ .split(/\s+/).filter((w,i,a)=>w&&a.indexOf(w)===i);
+const SENTENCES=["the quick brown fox jumps over the lazy dog","i will call you back in a few minutes","can we meet at the cafe after work","please send me the file when you are done","the train leaves at noon so do not be late","thank you for your help with the move","it looks like rain so take a coat","we need more milk eggs and bread","my sister lives in a small town by the sea","the meeting has been moved to friday","let me know if you have any questions","he left his keys on the kitchen table","what time does the store close tonight","she reads a book every week","turn left at the second light","the kids are playing in the park","i think we should try again tomorrow","this is the best soup i have ever had","our team won the game last night","do you want to go for a walk"];
+const $=id=>document.getElementById(id);
+const rand=a=>a[Math.floor(Math.random()*a.length)];
+const pick=(s,n)=>Array.from({length:n},()=>rand([...s])).join("");
+const store={get:(k,d)=>{try{return JSON.parse(localStorage.getItem("naimer-drill-"+k))??d}catch{return d}},set:(k,v)=>{try{localStorage.setItem("naimer-drill-"+k,JSON.stringify(v))}catch{}}};
+
+let layout=new URLSearchParams(location.search).get("layout")||store.get("layout","qwerty");
+if(!LAYOUTS[layout])layout="qwerty";
+let col={};
+const lettersIn=idx=>idx.map(i=>LAYOUTS[layout].cols[i]).join("").replace(/[^a-z]/g,"");
+const wordsIn=idx=>{const ok=new Set(lettersIn(idx));return WORDS.filter(w=>[...w].every(c=>ok.has(c)))};
+const LEFT=[0,1,2,3,4],RIGHT=[5,6,7,8,9],INDEX=[3,4,5,6],ALL=[0,1,2,3,4,5,6,7,8,9];
+
+let stats=store.get("letters",{});
+function weakLetters(){
+  const rate=c=>{const s=stats[c]||{hit:0,miss:0};return(s.miss+1)/(s.hit+s.miss+2)};
+  const seen=Object.keys(stats).filter(c=>/[a-z]/.test(c)&&(stats[c].hit+stats[c].miss)>=3);
+  return seen.sort((a,b)=>rate(b)-rate(a)).slice(0,5).filter(c=>stats[c].miss>0);
+}
+const stages=[
+ {name:"Left letters",cols:LEFT,about:"Random letters from the left hand's five columns.",gen:()=>pick(lettersIn(LEFT),4)},
+ {name:"Left words",cols:LEFT,about:"Words you type with the left hand only.",gen:()=>rand(wordsIn(LEFT))},
+ {name:"Right letters",cols:RIGHT,about:"Random letters from the right hand's five columns.",gen:()=>pick(lettersIn(RIGHT),4)},
+ {name:"Right words",cols:RIGHT,about:"Words you type with the right hand only.",gen:()=>rand(wordsIn(RIGHT))},
+ {name:"Index fingers",cols:INDEX,about:"The four middle columns. Each index finger covers two of them, which is where most mistakes happen.",gen:()=>pick(lettersIn(INDEX),4)},
+ {name:"Both hands",cols:ALL,about:"Common words using both hands.",gen:()=>rand(WORDS.filter(w=>w.length<=6))},
+ {name:"Sentences",cols:ALL,spaces:true,about:"Whole sentences. Press Space between words.",gen:()=>rand(SENTENCES)},
+ {name:"Weak letters",cols:ALL,about:"Letters you miss most often, from your earlier drills on this browser.",gen:()=>{
+   const weak=weakLetters();
+   if(!weak.length)return pick(lettersIn(ALL),4);
+   const ws=WORDS.filter(w=>w.length<=7&&[...w].some(c=>weak.includes(c)));
+   return Math.random()<0.5||!ws.length?Array.from({length:4},()=>Math.random()<0.7?rand(weak):rand([...lettersIn(ALL)])).join(""):rand(ws)}},
+ {name:"One-minute test",cols:ALL,timed:true,about:"Type as many words as you can in 60 seconds. The clock starts at your first key.",gen:()=>rand(WORDS.filter(w=>w.length<=6))}];
+
+let st=store.get("stage",0);if(!stages[st])st=0;
+let w,pos,done,right,total,startAt,chars,timer,over;
+
+function buildKeyboard(){
+  const L=LAYOUTS[layout];col={};
+  L.cols.forEach((ls,i)=>[...ls].forEach(c=>col[c]=i));
+  $("kb").innerHTML="";
+  L.cols.forEach((ls,i)=>{const d=document.createElement("div");d.className="col";d.id="c"+i;
+    [...ls].forEach(c=>{const s=document.createElement("span");s.textContent=c;if(c===L.home[i])s.className="home";d.appendChild(s)});
+    $("kb").appendChild(d)});
+}
+function buttons(){
+  $("layouts").innerHTML="";
+  Object.entries(LAYOUTS).forEach(([k,v])=>{const b=document.createElement("button");b.textContent=v.name;b.classList.toggle("on",k===layout);
+    b.onclick=()=>{layout=k;store.set("layout",k);buildKeyboard();buttons();reset();$("pad").focus()};$("layouts").appendChild(b)});
+  $("stages").innerHTML="";
+  stages.forEach((s,i)=>{const b=document.createElement("button");b.textContent=(i+1)+". "+s.name;b.classList.toggle("on",i===st);
+    b.onclick=()=>{st=i;store.set("stage",i);buttons();reset();$("pad").focus()};$("stages").appendChild(b)});
+}
+function reset(){
+  done=right=total=chars=0;startAt=null;over=false;clearInterval(timer);
+  $("about").textContent=stages[st].about;$("result").textContent="";
+  if(stages[st].name==="Weak letters"&&!weakLetters().length)$("about").textContent+=" No misses recorded yet, so this uses all letters for now.";
+  next();
+}
+function next(){w=stages[st].gen();pos=0;paint()}
+function home(i){return LAYOUTS[layout].home[i]}
+function paint(badIdx){
+  const s=stages[st];
+  document.querySelectorAll(".col").forEach((c,i)=>{c.classList.remove("hint","bad");c.classList.toggle("off",!s.cols.includes(i))});
+  const want=w[pos]===" "?null:col[w[pos]];
+  if(badIdx!==undefined){$("c"+badIdx).classList.add("bad");if(want!=null)$("c"+want).classList.add("hint")}
+  else if($("hints").checked&&want!=null&&!over)$("c"+want).classList.add("hint");
+  $("word").classList.toggle("long",w.length>12);
+  $("word").innerHTML=[...w].map((c,i)=>{const ch=c===" "?"<span class=sp>·</span>":c;
+    return `<span style="color:${i<pos?"#1D9E75":i===pos?"inherit":"#8888"};${i===pos?"text-decoration:underline":""}">${ch}</span>`}).join("");
+  const pct=total?Math.round(100*right/total):100;
+  let txt=`${done} done · ${pct}% right`;
+  if(s.timed){const left=startAt?Math.max(0,60-Math.floor((Date.now()-startAt)/1000)):60;txt=`${left}s left · ${pct}% right`}
+  else if(done>=20&&pct>=90&&st<stages.length-1)txt+=" · ready for the next drill";
+  $("stats").textContent=txt;
+}
+function finishTest(){
+  over=true;clearInterval(timer);
+  const wpm=Math.round(chars/5);
+  const best=store.get("best-"+layout,0);
+  if(wpm>best)store.set("best-"+layout,wpm);
+  $("result").textContent=`${wpm} words per minute, ${total?Math.round(100*right/total):100}% right`+(wpm>best?" · your best yet":` · best ${best}`)+". Press Return to go again.";
+  paint();
+}
+function record(c,ok){if(!/[a-z]/.test(c))return;const s=stats[c]||{hit:0,miss:0};ok?s.hit++:s.miss++;stats[c]=s;store.set("letters",stats)}
+
+$("pad").addEventListener("focus",()=>$("status").textContent="Type with the home-row keys");
+$("pad").addEventListener("blur",()=>$("status").textContent="Click here, then type");
+$("hints").addEventListener("change",()=>{paint();$("pad").focus()});
+$("pad").addEventListener("keydown",e=>{
+  $("last").textContent=`Last key: key=${JSON.stringify(e.key)} code=${e.code}`;
+  if(e.metaKey||e.ctrlKey||e.altKey)return;
+  const s=stages[st];
+  if(over){if(e.key==="Enter"){e.preventDefault();reset()}return}
+  const idx=CODES.indexOf(e.code);
+  const target=w[pos];
+  if(e.code==="Space"){
+    e.preventDefault();
+    if(target!==" ")return;
+    total++;right++;pos++;chars++;paint();return;
+  }
+  if(idx<0){if(e.key.length===1){e.preventDefault();$("status").textContent="Only the home-row keys, plus Space in sentences"}return}
+  e.preventDefault();
+  if(target===" "){$("status").textContent="Press Space";total++;paint();return}
+  if(s.timed&&!startAt){startAt=Date.now();timer=setInterval(()=>{if(Date.now()-startAt>=60000)finishTest();else paint()},250)}
+  total++;
+  if(idx===col[target]){right++;pos++;chars++;record(target,true);$("status").textContent="Type with the home-row keys";
+    if(pos===w.length){done++;if(s.timed)chars++;next()}else paint()}
+  else{record(target,false);$("status").textContent=`"${target}" is on ${home(col[target])}, not ${home(idx)}`;paint(idx)}
+});
+buildKeyboard();buttons();reset();
+</script></body></html>
