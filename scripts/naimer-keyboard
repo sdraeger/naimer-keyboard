@@ -18,8 +18,10 @@ naimer-keyboard updates on | off         install new releases by itself (on by d
 naimer-keyboard learning show            what it learned from your typing: how many lines, the newest ones, where the slip rates are
 naimer-keyboard learning on | off        learn from your typing, or stop it and use nothing kept (on by default)
 naimer-keyboard learning delete          delete everything it learned from your typing
-naimer-keyboard screen-text on | off     read, or stop reading, the text shown above the box you type in (on by default)
+naimer-keyboard screen-text on | off     read, or stop reading, the text shown above the box you type in and, with the exceptions PRIVACY.md lists, the box's own text (on by default)
 naimer-keyboard layout qwerty | norman   the layout your fingers type on (QWERTY by default)
+naimer-keyboard keys 26 | 10             every letter on its own key, with typos still corrected, or the ten home keys (or tap the right Option key three times)
+naimer-keyboard hand right | left | both  type with one hand: each key of that half also stands for its mirror key
 naimer-keyboard model [name | default]   show installed models, or switch the active model
 naimer-keyboard unload                   unload the model from memory while keeping the menu bar app running
 naimer-keyboard logs                     where the logs are, and their newest lines
@@ -33,6 +35,7 @@ defaults_bool() { defaults read "$BUNDLE_ID" "$1" 2>/dev/null || echo unset; }
 case "${1:-status}" in
     status)
         # nothing is asked of an app that is not running: any question but --quit would start it
+        fit=""
         if [[ ! -x $EXE ]]; then
             say "Keyboard: the app is missing ($APP); run install.sh again to put it back"
             perm="unknown"
@@ -41,6 +44,8 @@ case "${1:-status}" in
             perm="unknown while the app is not running"
         else
             say "Keyboard: $(app_status)"
+            # whether the engine running reads the keys of the hand set (empty: no hand check, or none running yet)
+            fit=$("$EXE" --hand 2>/dev/null || true)
             perm=$("$EXE" --permission 2>/dev/null || echo unknown)
             [[ $perm == trusted ]] && perm=allowed
             [[ $perm == "not trusted" ]] && perm="not allowed: turn on Naimer Keyboard in System Settings > Privacy & Security > Accessibility (the page may be called Device Control and Data Access)"
@@ -48,6 +53,20 @@ case "${1:-status}" in
         say "Version: $(basename "$(readlink "$SUPPORT/rt/current" 2>/dev/null || echo none)")"
         say "Accessibility: $perm"
         say "Layout: $(cat "$SUPPORT/layout" 2>/dev/null || echo qwerty)"
+        hand=$(defaults read "$BUNDLE_ID" hand 2>/dev/null || echo both)
+        if [[ $(defaults read "$BUNDLE_ID" keys 2>/dev/null || echo 10) == 26 ]]; then
+            case $fit in
+                no-hand|other-hand|other-keys) say "Keys: 26, but the keyboard's engine does not know them, so your keys pass as typed; run $(naimer_cmd) update" ;;
+                *) say "Keys: 26" ;;
+            esac
+        else
+        case $fit in
+            no-hand) say "Hand: $hand, but the keyboard's engine does not know one-hand typing, so your keys pass as typed; run $(naimer_cmd) update" ;;
+            other-hand|other-keys) say "Hand: $hand, but the keyboard's engine reads another hand, so your keys pass as typed; run $(naimer_cmd) update" ;;
+            unasked) say "Hand: $hand, but the keyboard's engine reads one hand, so your keys pass as typed; run $(naimer_cmd) update" ;;
+            *) say "Hand: $hand" ;;
+        esac
+        fi
         n=0
         if [[ -f $SUPPORT/typed.jsonl ]]; then n=$(wc -l < "$SUPPORT/typed.jsonl" | tr -d ' '); fi
         if [[ -f $SUPPORT/learning-off ]]; then say "Learning: off ($n lines kept)"; else say "Learning: on ($n lines kept)"; fi
@@ -118,9 +137,9 @@ for line in sys.stdin:
         esac ;;
     screen-text)
         case "${2:-}" in
-            on) defaults write "$BUNDLE_ID" readAbove -bool true; restart_app; say "The text shown above the box you type in is read again" ;;
+            on) defaults write "$BUNDLE_ID" readAbove -bool true; restart_app; say "The text shown above the box you type in, and the box's own text, are read again" ;;
             off) defaults write "$BUNDLE_ID" readAbove -bool false; restart_app
-                 say "The text shown above the box you type in is no longer read (the text before the cursor still is)" ;;
+                 say "The text shown above the box you type in, and the box's own text, are no longer read (except, as PRIVACY.md lists: in Firefox, Chrome or Safari after each key, in Firefox's address bar and search box also after a click, in a Mac app's own text fields after each space or a press of both Shift keys, and in Spotlight after a correction)" ;;
             *) usage; exit 2 ;;
         esac ;;
     layout)
@@ -128,6 +147,27 @@ for line in sys.stdin:
             qwerty|norman) printf '%s\n' "$2" > "$SUPPORT/layout"
                            defaults write "$BUNDLE_ID" layout "$2"
                            restart_app; say "Layout: $2" ;;
+            *) usage; exit 2 ;;
+        esac ;;
+    keys)
+        case "${2:-}" in
+            26) defaults write "$BUNDLE_ID" keys -int 26               # the app's setting, as its three taps write it
+                restart_app; say "Keys: 26" ;;
+            10) defaults delete "$BUNDLE_ID" keys 2>/dev/null || true
+                restart_app
+                hand=$(defaults read "$BUNDLE_ID" hand 2>/dev/null || echo both)
+                case $hand in
+                    right|left) say "Keys: the $hand hand's 15 ($(naimer_cmd) hand both for the ten home keys)" ;;
+                    *) say "Keys: 10" ;;
+                esac ;;
+            *) usage; exit 2 ;;
+        esac ;;
+    hand)
+        case "${2:-}" in
+            right|left|both) defaults write "$BUNDLE_ID" hand "$2"    # the app's setting, the one switch: it
+                             defaults delete "$BUNDLE_ID" keys 2>/dev/null || true
+                             rm -f "$SUPPORT/hand"                     # tells the decoder (a test build's file goes)
+                             restart_app; say "Hand: $2" ;;
             *) usage; exit 2 ;;
         esac ;;
     model)

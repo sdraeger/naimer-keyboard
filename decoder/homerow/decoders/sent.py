@@ -26,6 +26,7 @@ _run = None
 _recent = []
 _times = None
 _app = None
+_against = None
 _typing = None
 _sites = None
 RETYPE = os.environ.get('HOMEROW_SENT_RETYPE', '1') not in ('', '0')
@@ -95,7 +96,7 @@ def codes_of(typed, fixed, caps, E):
             a = (fixed or {}).get(i)
             if not a or i in caps:
                 out.append(E.key(c, 0))
-            elif len(a) == 1:
+            elif len(a) == 1 and (not (len(SHIFTS[c]) == 1 and a in SHIFTS[c])):
                 out.append(E.known(a))
             elif set(a) <= SHIFTS[c]:
                 out.append(E.key(c, 1))
@@ -596,6 +597,7 @@ class Run:
         self.text, self.keys, self.ends = ('', [], [0])
         self.at = None
         self.typed, self.codes, self.shown = ('', [], '')
+        self.ag = ()
         self.lead = 0
         self.counted = 0
         self.full = None
@@ -697,6 +699,9 @@ def _start(run, recent, kind):
     global _run
     _retype_close(_run[1] if _run is not None else None)
     _session(recent)
+    lv = getattr(_engine, 'live', None)
+    if lv is not None and hasattr(lv, 'set_against'):
+        lv.set_against([], [])
     _run = (run, Run(_engine))
     _run[1].kind = kind
     if hasattr(_engine, 'line'):
@@ -725,14 +730,17 @@ def _read(typed, fixed, context, caps, recent, run, kind=None, enter=False):
     if a is None:
         return None
     r, codes = a
-    if typed == r.typed and codes == r.codes and (r.at == r.text) and (not r.again):
+    ag = tuple(_against or ())
+    if typed == r.typed and codes == r.codes and (r.at == r.text) and (not r.again) and (ag == r.ag):
         return r.shown
     again, r.again = (r.again, False)
     _retype_seen(r, typed, context or '')
     lk, lt, j = _lead(r)
+    lv = getattr(_engine, 'live', None)
+    if lv is not None and hasattr(lv, 'set_against'):
+        lv.set_against([(len(lk) + s, len(lk) + e, t) for s, e, t in _against or ()], list(lk) + list(codes))
     if not enter and (not again) and hasattr(_engine, 'late'):
         _engine.late(lk, lt, codes)
-    lv = getattr(_engine, 'live', None)
     if lv is not None and (getattr(lv, 'taus', None) is not None or _ctx_timing()):
         lv.taus = _line_taus(r, len(r.keys) + len(codes)) if _ctx_timing() else None
     text = _engine.read(lk, lt, codes)
@@ -754,7 +762,7 @@ def _read(typed, fixed, context, caps, recent, run, kind=None, enter=False):
             _po_stop(e)
     if caps:
         text = _capitals(typed, text, caps)
-    r.typed, r.codes, r.shown, r.at = (typed, codes, text, r.text)
+    r.typed, r.codes, r.shown, r.at, r.ag = (typed, codes, text, r.text, ag)
     return text
 
 def _capitals(typed, text, caps):
@@ -809,9 +817,10 @@ def _anew_after_error(fn):
     return read
 
 @_anew_after_error
-def decode(typed, fixed=None, slips=False, live=False, recent=None, exact_shift=None, run=None, context='', context_kind=None, context_app=None, caps=None, split=False, key_t=None, mark_slips=False):
-    global _sc_t, _sc_idle, _sc_done, _sc_in
+def decode(typed, fixed=None, slips=False, live=False, recent=None, exact_shift=None, run=None, context='', context_kind=None, context_app=None, caps=None, split=False, key_t=None, mark_slips=False, against=None):
+    global _sc_t, _sc_idle, _sc_done, _sc_in, _against
     _sc_in = True
+    _against = against
     if _po_due:
         _online_refresh()
     if _slips() is not None:
@@ -881,7 +890,9 @@ def _decode(typed, fixed, slips, live, recent, exact_shift, run, context, contex
     return typed
 
 @_anew_after_error
-def alternatives(typed, start, end, n=6, fixed=None, slips=False, live=False, recent=None, exact_shift=None, run=None, context='', context_kind=None, context_app=None, caps=None, mark_slips=False):
+def alternatives(typed, start, end, n=6, fixed=None, slips=False, live=False, recent=None, exact_shift=None, run=None, context='', context_kind=None, context_app=None, caps=None, mark_slips=False, against=None):
+    global _against
+    _against = against
     _marks(mark_slips)
     out = []
     if typed and ours(context_kind, exact_shift):
@@ -908,7 +919,9 @@ def alternatives(typed, start, end, n=6, fixed=None, slips=False, live=False, re
     return out[:n]
 
 @_anew_after_error
-def next_lines(typed, shown, fixed=None, slips=False, live=False, recent=None, exact_shift=None, run=None, context='', context_kind=None, context_app=None, caps=None, split=False, mark_slips=False):
+def next_lines(typed, shown, fixed=None, slips=False, live=False, recent=None, exact_shift=None, run=None, context='', context_kind=None, context_app=None, caps=None, split=False, mark_slips=False, against=None):
+    global _against
+    _against = against
     _marks(mark_slips)
     if not typed or not ours(context_kind, exact_shift):
         return []

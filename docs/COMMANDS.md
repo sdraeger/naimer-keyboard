@@ -10,8 +10,10 @@ naimer-keyboard updates on | off         install new releases by itself (on by d
 naimer-keyboard learning show            what it learned from your typing: how many lines, the newest ones, where the slip rates are
 naimer-keyboard learning on | off        learn from your typing, or stop it and use nothing kept (on by default)
 naimer-keyboard learning delete          delete everything it learned from your typing
-naimer-keyboard screen-text on | off     read, or stop reading, the text shown above the box you type in (on by default)
+naimer-keyboard screen-text on | off     read, or stop reading, the text shown above the box you type in and, with the exceptions PRIVACY.md lists, the box's own text (on by default)
 naimer-keyboard layout qwerty | norman   the layout your fingers type on (QWERTY by default)
+naimer-keyboard keys 26 | 10             every letter on its own key, with typos still corrected, or the ten home keys (or tap the right Option key three times)
+naimer-keyboard hand right | left | both  type with one hand: each key of that half also stands for its mirror key
 naimer-keyboard logs                     where the logs are, and their newest lines
 naimer-keyboard quit                     quit it until your next login and free the memory its model uses
 naimer-keyboard uninstall                remove the keyboard and everything it kept

@@ -28,13 +28,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         ])
         port = Control.serve { [weak self] cmd in self?.command(cmd) ?? "off" }
         Log.event("app-started", [("trusted", Permission.trusted ? 1 : 0)])
-
         statusMenu = StatusMenu(actions: makeMenuActions())
 
-        let t = DoubleTap { [weak self] in
+        let t = DoubleTap({ [weak self] in
             guard let self else { return }
             self.setOn(!self.isOn)
-        }
+        }, thrice: { [weak self] in self?.changeKeys() })
         t.start()
         toggle = t
         onTrustLost = { [weak self] in self?.toggle?.start() }
@@ -106,6 +105,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             return "off"
         case "--permission":
             return Permission.trusted ? "trusted" : "not trusted"
+        case "--hand":
+            return engine?.handState ?? ""
         case "--request-access":
             Log.event("access-requested")
             return Permission.request() ? "trusted" : "asked"
@@ -384,6 +385,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         p.arguments = ["-c", script, "_", Bundle.main.bundleURL.path, exe]
         try? p.run()
         quit()
+    }
+
+    private func changeKeys() {
+        let all = Keys.map.hand != .all
+        Keys.keep(all: all)
+        setOn(false)
+        Keys.map = Keys.chosen()
+        Log.event("keys-changed", [("keys", Double(Keys.map.homeKeys.count))])
+        Banner.show(all ? "26 keys" : Keys.map.hand == nil ? "10 keys" : "One hand", "Naimer Keyboard", seconds: 1)
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) { [weak self] in self?.setOn(true) }
     }
 
     private func waitForTrust() {

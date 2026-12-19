@@ -7,6 +7,8 @@ for _pair in os.environ.get('HOMEROW_CONTEXT_APPS', '').split(','):
         APPS[_app] = _kind or None
 
 def source_of(context_kind=None, context_app=None):
+    if context_kind == 'plain':
+        return None
     if context_kind in ('launcher', 'prompt', 'email', 'chat'):
         return context_kind
     if context_kind in ('search', 'address'):

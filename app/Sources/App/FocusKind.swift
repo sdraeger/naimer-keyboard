@@ -12,8 +12,17 @@ final class FocusKind {
     var onCount: ((String) -> Void)?
     var gecko = true
     var electronApps = Set(ElectronFocus.defaultApps)
-    var onAbove: ((_ pid: pid_t, _ send: AboveSend?) -> Void)?
+    var onAbove: ((_ pid: pid_t, _ send: AboveSend?, _ box: PlaceKind.Box?) -> Void)?
     var onAboveRead: ((_ pid: pid_t, _ inPage: Bool, _ timedOut: Bool, _ began: TimeInterval) -> Void)?
+    var onLineRead: ((_ pid: pid_t, _ at: Int, _ found: LineFound?) -> Void)?
+    struct LineFound {
+        var before: String
+        var after: String
+        var selected: Bool?
+        var count: Int?
+        var typedDuring: Bool
+        var box: PlaceKind.Box? = nil
+    }
     private(set) var page = HeldPage()
     var readPageKind = false
     var readChatNames = false
@@ -154,7 +163,7 @@ final class FocusKind {
         windowOrdinary = nil
         native = false
         page = HeldPage()
-        if above.clear() { onAbove?(pid, nil) }
+        if above.clear() { onAbove?(pid, nil, nil) }
         guard let rl = runLoop, let app else { pid = 0; hear(nil); return }
         let p = app.processIdentifier, id = app.bundleIdentifier ?? "", path = app.bundleURL?.path ?? ""
         pid = p
@@ -193,13 +202,16 @@ final class FocusKind {
         moveLock.unlock()
     }
 
-    func refresh(after: TimeInterval, again: Bool = false, scroll: Bool = false, click: CGPoint? = nil) {
+    func refresh(after: TimeInterval, again: Bool = false, scroll: Bool = false, click: CGPoint? = nil, line: Int? = nil) {
         guard runLoop != nil else { return }
         let p = pid
         DispatchQueue.main.asyncAfter(deadline: .now() + after) { [weak self] in
-            guard let self, let rl = self.runLoop, self.pid == p, p > 0 else { return }
+            guard let self, let rl = self.runLoop, self.pid == p, p > 0 else {
+                if let line { self?.onLineRead?(p, line, nil) }
+                return
+            }
             CFRunLoopPerformBlock(rl, CFRunLoopMode.defaultMode.rawValue) { [weak self] in
-                self?.reread(p, again: again, scroll: scroll, click: click)
+                self?.reread(p, again: again, scroll: scroll, click: click, line: line)
             }
             CFRunLoopWakeUp(rl)
         }
@@ -425,7 +437,9 @@ final class FocusKind {
         return l.holds
     }
 
-    private func reread(_ p: pid_t, again: Bool = false, scroll: Bool = false, click: CGPoint? = nil) {
+    private func reread(_ p: pid_t, again: Bool = false, scroll: Bool = false, click: CGPoint? = nil, line: Int? = nil) {
+        var lineAsked = line != nil
+        defer { if lineAsked, let line { lineFound(p, line, nil) } }
         guard p == observedPid, let app = observedApp else { return }
         ReadsOut.shared.begin(.focus)
         defer { ReadsOut.shared.end(.focus) }
@@ -465,7 +479,8 @@ final class FocusKind {
         publish(kind: r.kind, text: r.text, role: r.role, moved: moved, newField: new, same: heldField(element, r),
                 secure: r.secure, bar: bar, holds: new ? holdsRun(element, r) : nil, began: began, for: p)
         tellWindow(element, for: p)
-        aboveStep(element, r, again: again)
+        lineAsked = false
+        aboveStep(element, r, again: again, line: line)
         if observedGecko, let role = r.role {
             if role == "AXWindow" || role == "AXApplication" { wake(p, silent: true) } else { wakes[p]?.read() }
         }
@@ -726,8 +741,11 @@ final class FocusKind {
     private static let maybeField: Set<String> = ["AXWebArea", "AXTextArea", "AXTextField", "AXComboBox", "AXGroup"]
     private static let suggestion: Set<String> = ["AXStaticText", "AXMenuItem", "AXRow", "AXCell"]
 
-    private func aboveStep(_ element: AXUIElement, _ r: Reading, again: Bool) {
-        guard aboveOn else { return }
+    private func aboveStep(_ element: AXUIElement, _ r: Reading, again: Bool, line: Int? = nil) {
+        guard aboveOn else {
+            if let line { lineFound(observedPid, line, nil) }
+            return
+        }
         defer { if above.held == nil { aboveField = nil } }
         let field: Bool?
         if r.secure || IsSecureEventInputEnabled() {
@@ -746,18 +764,19 @@ final class FocusKind {
         let ownText = r.isBar != true
         switch above.focused(element, field: field, again: again) {
         case .none:
-            break
+            if let line { lineFound(observedPid, line, nil) }
         case .drop:
             publishAbove(nil, for: observedPid)
+            if let line { lineFound(observedPid, line, nil) }
         case .read(let g):
             aboveField = (element, r)
             startReading(element, gen: g, again: again, pageBox: pageBox, ownText: ownText, role: r.role,
-                         search: r.kind == "search")
+                         search: r.kind == "search", line: line, text: r.text == true)
         case .dropAndRead(let g):
             aboveField = (element, r)
             publishAbove(nil, for: observedPid)
             startReading(element, gen: g, again: false, pageBox: pageBox, ownText: ownText, role: r.role,
-                         search: r.kind == "search")
+                         search: r.kind == "search", line: line, text: r.text == true)
         }
     }
     private var aboveField: (element: AXUIElement, reading: Reading)?
@@ -771,7 +790,7 @@ final class FocusKind {
     private var landed: AboveCaret?
 
     private func startReading(_ element: AXUIElement, gen g: Int, again: Bool, pageBox: Bool, ownText: Bool, role: String?,
-                              search: Bool = false) {
+                              search: Bool = false, line: Int? = nil, text: Bool = false) {
         let p = observedPid
         let files = search && readFileNames && FileNames.apps.contains(observedId)
         let guarded = FrontGate.isGuarded(observedId)
@@ -780,6 +799,8 @@ final class FocusKind {
         let bar = barApps.contains(observedId) && BarField.roles.contains(role ?? "")
         aboveQueue.async { [weak self] in
             guard let self else { return }
+            var lineAsked = line != nil
+            defer { if lineAsked, let line { self.lineFound(p, line, nil) } }
             guard self.above.current(g) else { self.count("above-stale"); return }
             guard !IsSecureEventInputEnabled() else { self.count("above-skipped-secure-input"); return }
             ReadsOut.shared.begin(.above)
@@ -789,17 +810,23 @@ final class FocusKind {
                 return
             }
             var pageBox = pageBox
+            var ownOnly = false
+            var seen = FrontGate.WindowSeen.unknown
             if guarded {
-                guard let w = AXAboveNode.writing(node.element, wait: AboveText.perAsk) else {
-                    self.count("above-skipped-window-unknown")
-                    return
+                seen = AXAboveNode.windowSeen(node.element, wait: AboveText.perAsk)
+                if seen == .writing {
+                    pageBox = true
+                } else {
+                    self.count(seen == .other ? "above-skipped-not-writing" : "above-skipped-window-unknown")
+                    guard text, role != "AXWebArea" else { return }
+                    ownOnly = true
+                    self.count("above-own-text-only")
                 }
-                guard w else { self.count("above-skipped-not-writing"); return }
-                pageBox = true
             }
-            let box = ownText && !bar ? self.above.box(g) : .none
+            let boxKind: PlaceKind.Box? = ownOnly ? PlaceKind.Box(search: search, window: seen) : nil
+            let box = ownText && !bar ? (line != nil ? .read : self.above.box(g)) : .none
             let began = ProcessInfo.processInfo.systemUptime
-            let r = AboveText.read(node, box: box, pageBox: pageBox,
+            let r = AboveText.read(node, box: box, pageBox: pageBox, ownOnly: ownOnly,
                                    typed: { [weak self] n in
                                        guard let self, let a = n as? AXAboveNode else { return false }
                                        return self.above.wasTyped(a.element)
@@ -807,7 +834,7 @@ final class FocusKind {
                                    across: true,
                                    names: names,
                                    pageKind: self.readPageKind && !guarded,
-                                   chat: self.readChatNames,
+                                   chat: self.readChatNames && !ownOnly,
                                    replaces: again ? { [weak self] in AboveText.touches($0, landed: self?.landed) } : nil,
                                    wanted: { [weak self] in self?.above.current(g) ?? false })
             if box == .read { self.landed = r.caret }
@@ -860,6 +887,22 @@ final class FocusKind {
                 names.append(Self.charsBucket((r.before?.count ?? 0) + (r.after?.count ?? 0), "above-box-chars"))
             }
             var send = AboveText.send(r, again: again, typedDuring: typedDuring)
+            if let line, box == .read {
+                if var s = send, !typedDuring {
+                    s.before = ""
+                    send = s
+                }
+                lineAsked = false
+                let found = r.caret.map { c in
+                    LineFound(before: r.before ?? "", after: r.after ?? "", selected: c.length > 0, count: c.count,
+                              typedDuring: typedDuring, box: boxKind)
+                } ?? (r.boxPath == "empty" ? LineFound(before: "", after: "", selected: false, count: 0, typedDuring: typedDuring,
+                                                       box: boxKind)
+                      : nil)
+                names.append(found == nil ? "line-read-unread" : typedDuring ? "line-read-typed-during"
+                             : found?.selected == true ? "line-read-selected" : "line-read")
+                self.lineFound(p, line, found)
+            }
             if files && self.above.current(g) {
                 var late = false
                 if let w = node.window(wait: AboveText.perAsk, timedOut: &late) {
@@ -897,7 +940,7 @@ final class FocusKind {
                 }
                 guard let send = toSend else { return }
                 guard counts else { self.onCount?("above-stale"); return }
-                self.onAbove?(p, send)
+                self.onAbove?(p, send, boxKind)
             }
         }
     }
@@ -1058,7 +1101,7 @@ final class FocusKind {
         DispatchQueue.main.async { [weak self] in
             guard let self else { return }
             guard self.above.current(g), self.pid == p else { self.onCount?("above-stale"); return }
-            self.onAbove?(p, send)
+            self.onAbove?(p, send, nil)
         }
     }
 
@@ -1119,10 +1162,14 @@ final class FocusKind {
         ms < 20 ? "above-ms-under-20" : ms < 50 ? "above-ms-20-49" : ms < 100 ? "above-ms-50-99" : "above-ms-100-plus"
     }
 
+    private func lineFound(_ p: pid_t, _ at: Int, _ found: LineFound?) {
+        DispatchQueue.main.async { [weak self] in self?.onLineRead?(p, at, found) }
+    }
+
     private func publishAbove(_ send: AboveSend?, for p: pid_t) {
         DispatchQueue.main.async { [weak self] in
             if send == nil { self?.page.dropped() }
-            self?.onAbove?(p, send)
+            self?.onAbove?(p, send, nil)
         }
     }
 

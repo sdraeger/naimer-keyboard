@@ -12,13 +12,13 @@ enum SelectionStep: Equatable {
         let shortcut = !modifiers.intersection([.command, .control, .option]).isEmpty
         if keyCode == Keys.escape && !shortcut { return .cancel }
         guard !shortcut && !modifiers.contains(.function) else { return .other }
-        if let h = Keys.home[keyCode] { return .add(home: h, letter: nil) }
+        if let h = Keys.map.home[keyCode] { return .add(home: h, letter: nil) }
         switch keyCode {
         case Keys.backspace: return hasKeys ? .back : .other
         case Keys.space, Keys.returnKey, Keys.keypadEnter: return hasKeys ? .pick : .other
         default: break
         }
-        if let c = character, let h = Keys.keyOf[c] { return .add(home: h, letter: c) }
+        if let c = character, let h = Keys.map.keyOf[c] { return .add(home: h, letter: c) }
         return .other
     }
 

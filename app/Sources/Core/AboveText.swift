@@ -97,7 +97,8 @@ public enum AboveText {
     }
 
     public static func read(_ focused: AboveNode, limit: Int = AboveText.limit, budget: TimeInterval = AboveText.budget,
-                            box: AboveBox = .none, pageBox: Bool = false, typed: (AboveNode) -> Bool = { _ in false },
+                            box: AboveBox = .none, pageBox: Bool = false, ownOnly: Bool = false,
+                            typed: (AboveNode) -> Bool = { _ in false },
                             across: Bool = false, names: Bool = false, pageKind: Bool = false, chat: Bool = false,
                             replaces: ((AboveCaret) -> Bool)? = nil,
                             clock: () -> TimeInterval = { ProcessInfo.processInfo.systemUptime },
@@ -167,7 +168,7 @@ public enum AboveText {
         if secure(role: me.role, subrole: me.subrole) { r.secure = true; return finish() }
         let page = me.role == "AXWebArea"
         var chain: [(node: AboveNode, info: AboveInfo)] = []
-        var up = me.parent
+        var up = ownOnly ? nil : me.parent
         while let p = up, chain.count < maxDepth, let pi = ask(p) {
             if pi.role == "AXApplication" { break }
             chain.append((p, pi))
@@ -216,6 +217,7 @@ public enum AboveText {
             r.keepBox = false
             r.boxPath = "selected"
         }
+        if ownOnly { return finish() }
         let placed = me.frame.map { $0.width > 0 && $0.height > 0 } ?? false
         var c = Collected(limit: limit, web: r.web, field: me.frame, across: across && r.web && placed)
         r.across = c.across
@@ -1006,17 +1008,39 @@ public final class AXAboveNode: AboveNode {
         return r
     }
 
-    public static func writing(_ element: AXUIElement, wait: TimeInterval) -> Bool? {
+    static func windowSeen(_ element: AXUIElement, wait: TimeInterval) -> FrontGate.WindowSeen {
+        let until = ProcessInfo.processInfo.systemUptime + wait
         AXUIElementSetMessagingTimeout(element, Float(wait))
         var w: CFTypeRef?
         guard AXUIElementCopyAttributeValue(element, kAXWindowAttribute as CFString, &w) == .success, let w,
-              CFGetTypeID(w) == AXUIElementGetTypeID() else { return nil }
-        let window = w as! AXUIElement
-        AXUIElementSetMessagingTimeout(window, Float(wait))
-        var t: CFTypeRef?
-        guard AXUIElementCopyAttributeValue(window, kAXTitleAttribute as CFString, &t) == .success,
-              let title = t as? String else { return nil }
-        return FrontGate.writing.contains { title.hasPrefix($0) }
+              CFGetTypeID(w) == AXUIElementGetTypeID() else { return .unknown }
+        return FrontGate.WindowSeen(id: documentId(ofWindow: w as! AXUIElement, until: until))
+    }
+
+    public static func documentId(ofWindow window: AXUIElement, until: TimeInterval) -> String? {
+        func left() -> Float? {
+            let s = until - ProcessInfo.processInfo.systemUptime
+            return s >= 0.001 ? Float(s) : nil
+        }
+        guard let t = left() else { return nil }
+        AXUIElementSetMessagingTimeout(window, t)
+        var kids: CFTypeRef?
+        let e = AXUIElementCopyAttributeValue(window, kAXChildrenAttribute as CFString, &kids)
+        if e == .cannotComplete { return nil }
+        var children: [AnyObject] = []
+        if e == .success, let all = kids as? [AnyObject] {
+            children = all.prefix(FrontGate.childrenAsked).filter { CFGetTypeID($0) == AXUIElementGetTypeID() }
+        }
+        return FrontGate.documentId(of: children) { kid in
+            guard let t = left() else { return .late }
+            let child = kid as! AXUIElement
+            AXUIElementSetMessagingTimeout(child, t)
+            var id: CFTypeRef?
+            let e = AXUIElementCopyAttributeValue(child, "AXDOMIdentifier" as CFString, &id)
+            if e == .cannotComplete { return .late }
+            guard e == .success, let s = id as? String else { return .without }
+            return .id(s)
+        }
     }
 
     public func same(as other: AboveNode) -> Bool {

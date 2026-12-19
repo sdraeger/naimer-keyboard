@@ -20,10 +20,15 @@ def _read_settings():
             lines = f.read(1 << 16).splitlines()
     except (OSError, ValueError):
         return {}
-    applied = {}
+    applied, hand = ({}, False)
     for line in lines:
         name, eq, value = line.strip().partition('=')
         name = name.strip()
+        if eq and name == 'HOMEROW_HAND':
+            if not hand:
+                sys.stderr.write("homerow: HOMEROW_HAND in the settings file is not read: the hand is the app's own setting, given in the environment\n")
+            hand = True
+            continue
         if eq and re.fullmatch('HOMEROW_[A-Z0-9_]+', name) and (name not in ('HOMEROW_SETTINGS', 'HOMEROW_ROOT')) and (name not in os.environ):
             os.environ[name] = applied[name] = value.strip()
     return applied
@@ -51,8 +56,11 @@ if ROOT not in sys.path:
     sys.path.insert(0, ROOT)
 from homerow import split as SPL
 from homerow.keymap import CANDIDATES, COLUMNS, HOME_KEYS, KEY_OF, SHIFTED, encode
+from homerow import keymap as _keymap
+PUT_IN = frozenset("'") if getattr(_keymap, 'HAND', '') else frozenset()
 SHIFT_OF = {base: s for s, base in SHIFTED.items()}
 UNSHIFTED = {k: ''.join((c for c in cands if not (c.isupper() or c in SHIFTED))) for k, cands in CANDIDATES.items()}
+SHIFT_SET = {k: ''.join((c for c in cands if c.isupper() or c in SHIFTED)) for k, cands in CANDIDATES.items()}
 
 def unshifted(c):
     if c in SHIFTED:
@@ -158,14 +166,23 @@ def key_for_key(typed_w, text_w, fixed_w):
             return False
     return True
 
-def shift_first(fixed_w, exact):
+def shift_first(fixed_w, exact, key=None):
     if not exact or len(fixed_w) != 1:
         return False
     a = fixed_w.get(0)
-    return a is not None and len(a) > 1 and all((c != unshifted(c) for c in a))
+    return a is not None and (len(a) > 1 or (key is not None and a == SHIFT_SET.get(key))) and all((c != unshifted(c) for c in a))
+
+def hand_line():
+    hand = getattr(_keymap, 'HAND', '') or ''
+    if not hand:
+        return None
+    S = sys.modules.get('homerow.sentence.search')
+    tab = getattr(S, 'TAB', None) if S is not None else None
+    own = tab is not None and str(getattr(tab, 'T', {}).get('version', '')).startswith('aalto-raw-fit-1-%s ' % hand)
+    return {'hand': hand, 'keys': ''.join(HOME_KEYS), 'slip_tables': 'own' if own else 'off', 'slip_counts': 'on' if os.environ.get('HOMEROW_SLIPS_FILE', '') else 'off', 'online': 'off' if os.environ.get('HOMEROW_SLIPS_ONLINE', '') in ('', '0') else 'on'}
 
 def slip_reading(typed_w, text_w, fixed_w, continues, exact=False):
-    return (not fixed_w or shift_first(fixed_w, exact)) and (not continues) and (len(typed_w) <= SLIP_MAX_KEYS) and (abs(len(text_w) - len(typed_w)) <= SLIP_MAX_LENGTH) and bool(text_w) and all((c in KEY_OF or c in typed_w for c in text_w)) and (distance(encode(text_w), typed_w, SLIP_MAX_DISTANCE) <= SLIP_MAX_DISTANCE)
+    return (not fixed_w or shift_first(fixed_w, exact, typed_w[:1] or None)) and (not continues) and (len(typed_w) <= SLIP_MAX_KEYS) and (abs(len(text_w) - len(typed_w)) <= SLIP_MAX_LENGTH) and bool(text_w) and all((c in KEY_OF or c in typed_w or c in PUT_IN for c in text_w)) and (distance(encode(text_w), typed_w, SLIP_MAX_DISTANCE) <= SLIP_MAX_DISTANCE)
 
 def is_mark(a):
     return len(a) == 1 and a == unshifted(a) and (not a.isalnum())
@@ -373,11 +390,25 @@ class Request:
         self.context_app = app if isinstance(app, str) else None
         self.caps = caps_positions(req.get('caps'), typed)
         self.caps_slips = bool(req.get('caps_slips'))
+        self.against = against_spans(req.get('against'), typed)
         t = req.get('key_t')
         self.key_t = float(t) if isinstance(t, (int, float)) and (not isinstance(t, bool)) else None
         self.run = run
         self.recent = recent
         self.continues = bool(context) and (not context[-1].isspace()) and (typed[:1] not in ('', ' ', '\n'))
+AGAINST_MAX = 16
+
+def against_spans(against, typed):
+    if not isinstance(against, list):
+        return None
+    out = []
+    for a in against[:AGAINST_MAX]:
+        if not (isinstance(a, list) and len(a) == 3):
+            continue
+        s, e, t = a
+        if isinstance(s, int) and isinstance(e, int) and (not isinstance(s, bool)) and (not isinstance(e, bool)) and (0 <= s < e <= len(typed)) and isinstance(t, str) and t and (not any((c in t for c in ' \n'))):
+            out.append((s, e, t))
+    return out or None
 
 def caps_positions(caps, typed):
     if not isinstance(caps, list) or not all((isinstance(i, int) and (not isinstance(i, bool)) for i in caps)):
@@ -462,6 +493,8 @@ class Decoder:
             kw['key_t'] = r.key_t
         if r.caps is not None and 'caps' in params:
             kw['caps'] = list(r.caps)
+        if r.against is not None and 'against' in params:
+            kw['against'] = list(r.against)
         fixed = r.fixed
         if r.exact_shift == MARK_SLIPS and 'mark_slips' in params:
             kw['mark_slips'] = True
@@ -482,6 +515,8 @@ class Decoder:
         framed.update(((i + len(window), v) for i, v in fixed.items()))
         if 'caps' in kw:
             kw['caps'] = [i + len(window) for i in kw['caps']]
+        if 'against' in kw:
+            kw['against'] = [(s + len(window), e + len(window), t) for s, e, t in kw['against']]
         return (encode(window) + r.typed, framed, window, kw)
 
     @staticmethod
@@ -836,6 +871,9 @@ def main(argv=None):
     parts = getattr(getattr(dec.mod, '_engine', None), 'off', None)
     if parts is not None:
         hello['off'] = list(parts)
+    hand = hand_line()
+    if hand is not None:
+        hello['hand'] = hand
     proto.write(json.dumps(hello) + '\n')
     proto.flush()
     if not args.keep_stderr:

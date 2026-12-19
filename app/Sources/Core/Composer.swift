@@ -85,13 +85,13 @@ final class Composer {
             break
         }
         if m.contains(.function) { return passThrough() }
-        if let k = Keys.home[key.keyCode] {
-            add(k, allowed: m.contains(.shift) ? Keys.shiftedColumns[k] : nil)
+        if let k = Keys.map.home[key.keyCode] {
+            add(k, allowed: m.contains(.shift) ? Keys.map.shiftedColumns[k] : nil)
             return .handled
         }
         guard let c = key.character else { return passThrough() }
         if !isComposing && !c.isLetter { return passThrough() }
-        if let k = Keys.keyOf[c] { add(k, allowed: String(c)) } else { add(c, allowed: nil) }
+        if let k = Keys.map.keyOf[c] { add(k, allowed: String(c)) } else { add(c, allowed: nil) }
         return .handled
     }
 
@@ -210,7 +210,7 @@ final class Composer {
         for (i, p) in r.enumerated() {
             if let a = literal[p] {
                 out[i] = Self.pick(out[i], from: a)
-            } else if let set = Keys.candidates[typed[p]] {
+            } else if let set = Keys.map.candidates[typed[p]] {
                 if !set.contains(out[i]) { out[i] = typed[p] }
             } else {
                 out[i] = typed[p]

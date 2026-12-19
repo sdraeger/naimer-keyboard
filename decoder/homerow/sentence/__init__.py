@@ -742,6 +742,30 @@ def line_class(L):
             return out[:n]
     return Line
 
+def slip_table(S, R, here, scale, cscale, spell):
+    from homerow import keymap as KM
+    hand = getattr(KM, 'HAND', '') or '' if getattr(KM, 'HAND_ROWS', 'all') in ('', 'all') else ''
+    if scale <= 0:
+        return None
+    from homerow.sentence import sliptab as ST, slipctxtab as SCT
+    if hand:
+        got = _part('hand slip tables', lambda: (json.load(open(os.path.join(here, 'sliptab-%s.json' % hand))), SCT.load(os.path.join(here, 'slipctx-%s.npz' % hand)) if cscale > 0 else None))
+        if got is None:
+            return None
+        T, C = got
+    else:
+        T, C = (json.load(open(os.path.join(here, 'sliptab.json'))), None)
+    if cscale > 0:
+        tab = SCT.CtxTab(T, scale=cscale, KEY0=R.KEY0, KNOWN=S.KNOWN, SP=S.SP, timing=os.environ.get('HOMEROW_SENT_SLIPCTX_TIMING', '').strip() not in ('', '0'), sc=os.environ.get('HOMEROW_SENT_SLIPCTX_SC', '').strip() not in ('', '0'), ctx=C)
+        tab.space_scale = scale
+    else:
+        tab = ST.Tab(T, scale=scale, KEY0=R.KEY0, KNOWN=S.KNOWN, SP=S.SP)
+    if hand:
+        tab.marks = tuple(sorted({R.KEYIDX[KEY_OF[c]] for c in ',.?\'"' if c in KEY_OF}))
+    if spell:
+        tab.spelling(ST.contracted(spell, os.path.join(here, 'contractions.tsv')), {c: R.KEYIDX[k] for c, k in KEY_OF.items() if c.isalpha() and c.islower()}, apos=None if "'" in KEY_OF else S.CODE.get("'"))
+    return tab
+
 def open_engine():
     folder = _path(os.environ['HOMEROW_SENT_MODEL']) if os.environ.get('HOMEROW_SENT_MODEL') else ''
     if not folder or not os.path.isdir(folder):
@@ -795,15 +819,7 @@ def open_engine():
         spell = ST.misspelled(os.path.join(here, 'misspelled.tsv'))
         real = ST.dictionary(os.path.join(here, 'dictionary.txt'))
     cscale = float(os.environ.get('HOMEROW_SENT_SLIPCTX') or 0)
-    if scale > 0 and cscale > 0:
-        from homerow.sentence import sliptab as ST, slipctxtab as SCT
-        S.TAB = SCT.CtxTab(json.load(open(os.path.join(here, 'sliptab.json'))), scale=cscale, KEY0=R.KEY0, KNOWN=S.KNOWN, SP=S.SP, timing=os.environ.get('HOMEROW_SENT_SLIPCTX_TIMING', '').strip() not in ('', '0'), sc=os.environ.get('HOMEROW_SENT_SLIPCTX_SC', '').strip() not in ('', '0'))
-        S.TAB.space_scale = scale
-    elif scale > 0:
-        from homerow.sentence import sliptab as ST
-        S.TAB = ST.Tab(json.load(open(os.path.join(here, 'sliptab.json'))), scale=scale, KEY0=R.KEY0, KNOWN=S.KNOWN, SP=S.SP)
-    if S.TAB is not None and spell:
-        S.TAB.spelling(ST.contracted(spell, os.path.join(here, 'contractions.tsv')), {c: R.KEYIDX[k] for c, k in KEY_OF.items() if c.isalpha() and c.islower()})
+    S.TAB = slip_table(S, R, here, scale, cscale, spell)
     limit = os.environ.get('HOMEROW_SENT_LIMIT', '0.12')
     live = line_class(L)(w, tok, memory=mem, beam=int(os.environ.get('HOMEROW_SENT_BEAM') or 4), inner=int(os.environ.get('HOMEROW_SENT_INNER') or 16), delta=float(os.environ.get('HOMEROW_SENT_DELTA') or 8.0), slip=slip, rho=float(os.environ.get('HOMEROW_SENT_RHO') or 0.8), cut=float(os.environ.get('HOMEROW_SENT_CUT') or 'inf'), apart=os.environ.get('HOMEROW_SENT_APART', '').strip() not in ('', '0'), lam=float(os.environ.get('HOMEROW_SENT_LAM') or 1.0), limit=float(limit) if limit.strip() else None)
     live.yields = os.environ.get('HOMEROW_SENT_IDLE_YIELD', '').strip() not in ('', '0')
@@ -837,6 +853,7 @@ def open_engine():
         live.show_post = 0
     live.show_post_cost = os.environ.get('HOMEROW_SENT_SHOW_POST_COST', '').strip() not in ('', '0')
     live.space = os.environ.get('HOMEROW_SENT_SPACE', '').strip() not in ('', '0')
+    live.AGAINST = float(os.environ.get('HOMEROW_SENT_AGAINST') or 0)
     expect = os.environ.get('HOMEROW_SENT_EXPECT', '')
     if expect.strip():
         from homerow.sentence import wordlist as WL

@@ -1,4 +1,4 @@
-// A short banner in the middle of the screen, shown when the keyboard turns itself off because its model did not load.
+// A short banner in the middle of the screen: the keys in use after three taps, or that the keyboard turned itself off.
 import Cocoa
 
 enum Banner {

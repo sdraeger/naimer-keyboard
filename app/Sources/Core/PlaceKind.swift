@@ -4,9 +4,19 @@ import Foundation
 enum PlaceKind {
     static let assistants: Set<String> = ["com.anthropic.claudefordesktop", "com.openai.codex", "com.openai.chat"]
 
-    static func of(launcher: Bool, bar: Bool, field: String?, app: String?, terminal: Bool) -> String? {
+    struct Box: Equatable {
+        var isSearch: Bool
+        var outside = true
+        static let search = Box(isSearch: true), plain = Box(isSearch: false)
+        static let searchSubrole = "AXSearchField"
+        var kind: String? { isSearch ? "search" : outside ? "plain" : nil }
+        var unnamed: Box { Box(isSearch: false, outside: outside) }
+    }
+
+    static func of(launcher: Bool, bar: Bool, box: Box? = nil, field: String?, app: String?, terminal: Bool) -> String? {
         if launcher { return "launcher" }
         if bar { return "address" }
+        if let box { return box.kind }
         return field ?? (terminal || app.map(assistants.contains) == true ? "prompt" : nil)
     }
 
@@ -23,6 +33,12 @@ enum PlaceKind {
         guard let host = PageHost.of(address) else { return nil }
         let h = host.hasPrefix("www.") ? String(host.dropFirst(4)) : host
         return pages.first { $0.hosts.contains(h) }?.kind
+    }
+}
+
+extension PlaceKind.Box {
+    init(search: Bool, window: FrontGate.WindowSeen) {
+        self.init(isSearch: search, outside: window.outside)
     }
 }
 

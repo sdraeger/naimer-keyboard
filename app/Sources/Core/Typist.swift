@@ -93,6 +93,20 @@ final class Typist {
     private(set) var allowed: [Int: String] = [:]
     private(set) var chosen: [(range: Range<Int>, text: [Character], exact: Bool)] = []
     private(set) var recent: [String] = []
+    var holdsLine = false
+    private(set) var line: [String] = []
+
+    func dropLine() {
+        if !line.isEmpty { onCount?("line-dropped") }
+        line = []
+    }
+
+    func lineToRecent() {
+        guard !line.isEmpty else { return }
+        recent += line
+        line = []
+        if recent.count > settings.recentWords { recent.removeFirst(recent.count - settings.recentWords) }
+    }
     private var cycle: (range: Range<Int>, keys: [Character], options: [[Character]], index: Int)?
     private struct RunCycle {
         var keys: [Character]
@@ -158,16 +172,7 @@ final class Typist {
     private var stretchOf: [Int: Int] = [:]
     private var stretchFirst: [Int: Int] = [:]
     private var reached: Set<Int> = []
-    private var deletedPlaces: [Int: Deleted] = [:]
     private var toHold: Set<WordID> = []
-    private struct Deleted { var shown: [Character]; var keys: [Character]; var stretch: Int; var chosen: Bool }
-    private var delStretch = 0
-    private var deleting = false
-    private var delStretchFirst: [Int: Int] = [:]
-    private var takenBack: [WordID: (place: Int, shown: [Character])] = [:]
-    private var against: [(place: Int, keys: [Character], text: [Character])] = []
-    private var keysIn = 0
-    private var emptiedAt = -2
     private var readFrom: [Int: Int] = [:]
     private var lineEnding = false
     private var pausedLast: Range<Int>?
@@ -202,8 +207,6 @@ final class Typist {
     var frozenOnScreen: Int { screenIndex(frozen) }
 
     func key(_ k: KeyInput) -> Outcome {
-        keysIn += 1
-        if !isComposing && k.keyCode == Keys.backspace && keysIn == emptiedAt + 1 { emptiedAt = keysIn }
         guard onRecord != nil else { return keyWalled(k) }
         let run = runsEnded
         keyHow = nil
@@ -384,7 +387,7 @@ final class Typist {
         if let o = pausedLast {
             pausedLast = nil
             let letter = m.intersection(.shortcut).isEmpty && !m.contains(.function)
-                && (Keys.home[k.keyCode] != nil || (k.character?.isLetter ?? false))
+                && (Keys.map.home[k.keyCode] != nil || (k.character?.isLetter ?? false))
             if letter && o.upperBound == typed.count && chosen.contains(where: { $0.range == o }) {
                 chosen.removeAll { $0.range == o }
                 onCount?("final-pause-reopened")
@@ -457,19 +460,19 @@ final class Typist {
             break
         }
         if m.contains(.function) { return endByKey(asShown: asShown) }
-        if let h = Keys.home[k.keyCode] {
+        if let h = Keys.map.home[k.keyCode] {
             guard decoder.isReady || decoder.isStarting else { return downPass() }
             let caps = m.contains(.capsLock) && capsLockCapitals
             if caps { capsStamps.insert(nextStamp) }
             if m.contains(.capsLock) { onCount?(caps ? "caps-lock-key" : "caps-lock-key-plain") }
-            return add(h, allowed: m.contains(.shift) ? Keys.shiftedColumns[h] : caps ? Keys.capsColumns[h] : nil)
+            return add(h, allowed: m.contains(.shift) ? Keys.map.shiftedColumns[h] : caps ? Keys.map.capsColumns[h] : nil)
         }
         guard let typedCharacter = k.character else { return endByKey(asShown: asShown) }
         let c = m.contains(.capsLock) && capsLockCapitals && typedCharacter.isLetter ? Keys.shift(typedCharacter)
             : typedCharacter
         if !isComposing && !c.isLetter { return .pass }
         guard decoder.isReady || decoder.isStarting else { return downPass() }
-        if let h = Keys.keyOf[c] { return add(h, allowed: String(c)) }
+        if let h = Keys.map.keyOf[c] { return add(h, allowed: String(c)) }
         return add(c, allowed: nil)
     }
 
@@ -477,7 +480,7 @@ final class Typist {
 
     func drop() { finish(keep: false) }
 
-    var keysAsTyped: String { String(typed.indices.map { allowed[$0]?.first ?? Keys.own(typed[$0]) }) }
+    var keysAsTyped: String { String(typed.indices.map { allowed[$0]?.first ?? Keys.ownTyped(typed[$0]) }) }
 
     func finishRun() -> (Int, String)? {
         guard isComposing else { return nil }
@@ -486,7 +489,10 @@ final class Typist {
         return fix
     }
 
-    func forgetRecent() { recent = [] }
+    func forgetRecent() {
+        recent = []
+        line = []
+    }
 
     func resync(to text: [Character]) {
         guard isComposing, text != screen else { return }
@@ -659,12 +665,12 @@ final class Typist {
         }
         let wholes = parts.filter(\.whole).compactMap { part in moved(part.keys).map { Part(keys: $0, shown: part.shown, whole: true) } }
         chars.replaceSubrange(a..<b, with: new)
-        typed.replaceSubrange(a..<b, with: new.map { c in c == " " ? c : Keys.keyOf[Self.plain(c)] ?? Self.plain(c) })
+        typed.replaceSubrange(a..<b, with: new.map { c in c == " " ? c : Keys.map.keyOf[Self.plain(c)] ?? Self.plain(c) })
         stamps.replaceSubrange(a..<b, with: new.indices.map { nextStamp + $0 })
         nextStamp += new.count
         var fixed: [Int: String] = [:]
         for (i, s) in allowed where i < a || i >= b { fixed[i < a ? i : i + delta] = s }
-        for (j, c) in new.enumerated() where c != " " && typed[a + j] != c || Keys.homeKeys.contains(c) { fixed[a + j] = String(c) }
+        for (j, c) in new.enumerated() where c != " " && typed[a + j] != c || Keys.map.homeKeys.contains(c) { fixed[a + j] = String(c) }
         allowed = fixed
         chosen = chosen.flatMap { ch -> [(range: Range<Int>, text: [Character], exact: Bool)] in
             if let r = moved(ch.range) { return [(r, ch.text, ch.exact)] }
@@ -782,7 +788,9 @@ final class Typist {
             let kept = holdLearning || heldRun != nil ? decideHeld(runsEnded) : true
             if onRecord != nil { note(.end, endHow ?? (keep ? "other" : "dropped"), answered: endAnswered) }
             runsEnded += 1
-            if keep && kept { remember(screen) }
+            if keep && kept {
+                if holdsLine && !lineEnding { hold(screen) } else { lineToRecent(); remember(screen) }
+            }
         }
         endHow = nil
         endAnswered = false
@@ -790,12 +798,7 @@ final class Typist {
         learnShown = [:]
         pins = [:]
         learnDeleted = [:]
-        deletedPlaces = [:]
-        delStretchFirst = [:]
-        deleting = false
         toHold = []
-        takenBack = [:]
-        against = []
         settledIDs = []
         onTheWay = [:]
         fixShown = [:]
@@ -845,6 +848,12 @@ final class Typist {
         if recent.count > settings.recentWords { recent.removeFirst(recent.count - settings.recentWords) }
     }
 
+    private func hold(_ s: [Character]) {
+        guard settings.recentWords > 0 else { return }
+        for w in s.split(separator: " ") where !w.isEmpty { line.append(Self.plain(String(w))) }
+        if line.count > settings.recentWords { line.removeFirst(line.count - settings.recentWords) }
+    }
+
     private func endByKey(asShown: StaticString? = nil) -> Outcome {
         guard isComposing else { return .pass }
         onCount?("run-ended-by-key")
@@ -876,7 +885,7 @@ final class Typist {
     }
 
     private func downPass() -> Outcome {
-        onCount?("decoder-down-key-passed")
+        onCount?(decoder.handUnfit ? "decoder-hand-unfit-key-passed" : "decoder-down-key-passed")
         endRun()
         return .pass
     }
@@ -888,8 +897,6 @@ final class Typist {
             onCount?("run-ended-long")
             endRun()
         }
-        if typed.isEmpty && keysIn != emptiedAt + 1 { deletedPlaces = [:]; delStretchFirst = [:]; against = [] }
-        deleting = false
         if c != " " && typed.last == " ", let r = Composer.words(typed).last { holdIfFixed(r) }
         if settings.learn && c != " " && typed.last == " ", let r = Composer.words(typed).last {
             learnSettle(r)
@@ -979,7 +986,7 @@ final class Typist {
 
     private func appendFixed(_ c: Character) {
         let i = typed.count
-        if let h = Keys.keyOf[c] {
+        if let h = Keys.map.keyOf[c] {
             typed.append(h)
             allowed[i] = String(c)
         } else {
@@ -1118,18 +1125,18 @@ final class Typist {
 
     @discardableResult
     func pin(stamp: Int) -> Bool {
-        guard isComposing, let i = stamps.lastIndex(of: stamp), i >= reach(), Keys.homeKeys.contains(typed[i]) else {
+        guard isComposing, let i = stamps.lastIndex(of: stamp), i >= reach(), Keys.map.homeKeys.contains(typed[i]) else {
             return false
         }
         let h = typed[i]
         let a = allowed[i]
-        if let a, !Self.isShiftSet(a) && !Keys.capitalSets.contains(a) { return false }
-        if h == "h", let a, Self.isShiftSet(a), i > 0, typed[i - 1] != " " {
+        if let a, !Self.isShiftSet(a) && !Keys.map.capitalSets.contains(a) { return false }
+        if h == "h", Keys.map.hand == nil, let a, Self.isShiftSet(a), i > 0, typed[i - 1] != " " {
             onCount?("hold-shift-h-in-word-not-pinned")
             return false
         }
         pins[stamp] = a ?? ""
-        allowed[i] = String(a == nil ? Keys.own(h) : Keys.shift(Keys.own(h)))
+        allowed[i] = String(a == nil ? Keys.ownTyped(h) : Keys.shift(Keys.ownTyped(h)))
         chosen.removeAll { $0.range.contains(i) }
         if let c = cycle, c.range.contains(i) { cycle = nil }
         runCycle = nil
@@ -1160,31 +1167,15 @@ final class Typist {
     }
 
     private func finishDeleted() {
-        let deleted = learnDeleted, fixes = fixDeleted, of = stretchOf, first = stretchFirst, places = deletedPlaces
-        let back = against, firsts = delStretchFirst, going = deleting
+        let deleted = learnDeleted, fixes = fixDeleted, of = stretchOf, first = stretchFirst
         finish(keep: false)
         learnDeleted = deleted
         fixDeleted = fixes
         stretchOf = of
         stretchFirst = first
-        deletedPlaces = places
-        delStretchFirst = firsts
-        deleting = going
-        against = back
-        emptiedAt = keysIn
     }
 
     private func noteDeleted(from n: Int) {
-        if !deleting { delStretch += 1; deleting = true }
-        for (i, r) in Composer.words(typed).enumerated() where r.upperBound > n {
-            delStretchFirst[delStretch] = min(delStretchFirst[delStretch] ?? i, i)
-            if deletedPlaces[i] == nil {
-                deletedPlaces[i] = Deleted(shown: shownFor(r)?.shown ?? [], keys: Array(typed[r]), stretch: delStretch,
-                                           chosen: chosen.contains { $0.range == r } && !fromFinal.contains(wordID(r)))
-            } else {
-                deletedPlaces[i]?.stretch = delStretch
-            }
-        }
         guard settings.learn else { return }
         if deleteTop == nil { stretch += 1 }
         let top = max(deleteTop ?? typed.count, typed.count)
@@ -1206,13 +1197,7 @@ final class Typist {
     }
 
     private func holdIfFixed(_ r: Range<Int>) {
-        let place = Composer.words(typed).firstIndex(of: r)
-        let was = place.flatMap { deletedPlaces.removeValue(forKey: $0) }
-        let pinned = r.contains { pins[stamps[$0]] != nil }
-        guard was != nil || pinned else { return }
-        if !pinned, let was, let place, !was.chosen, was.keys == Array(typed[r]), delStretchFirst[was.stretch] == place {
-            takenBack[wordID(r)] = (place, was.shown)
-        }
+        guard r.contains(where: { pins[stamps[$0]] != nil }) else { return }
         toHold.insert(wordID(r))
     }
 
@@ -1220,19 +1205,9 @@ final class Typist {
         guard !toHold.isEmpty, !lastWasLate else { return }
         let due = toHold
         toHold = []
-        defer { for id in due { takenBack[id] = nil } }
         for r in Composer.words(typed) where r.lowerBound >= frozen && due.contains(wordID(r)) {
             let id = wordID(r)
             guard let p = shownFor(r), !p.shown.isEmpty else { continue }
-            if let back = takenBack[id], back.shown == p.shown {
-                let keys = Array(typed[r])
-                if !against.contains(where: { $0.place == back.place && $0.keys == keys && $0.text == p.shown }) {
-                    against.append((back.place, keys, p.shown))
-                }
-                if fromFinal.remove(id) != nil { chosen.removeAll { $0.range == r } }
-                onCount?("retyped-same-reading-open")
-                continue
-            }
             if chosen.contains(where: { $0.range == r && $0.text == p.shown }) && !fromFinal.contains(id) { continue }
             chosen.removeAll { $0.range.overlaps(r) }
             chosen.append((r, p.shown, keyForKey(r, p.shown)))
@@ -2230,6 +2205,28 @@ final class Typist {
         return out.count == typed.count ? out : nil
     }
 
+    static func allPieces(_ shown: [Character], for typed: [[Character]]) -> [[Range<Int>]] {
+        let ps = pieces(shown)
+        if ps.count == typed.count { return [ps] }
+        var out: [[Range<Int>]] = []
+        for c in allCounts(typed.filter { $0.first != " " }, ps.map { Array(shown[$0]) }.filter { $0.first != " " }) {
+            var rs: [Range<Int>] = [], i = 0, n = 0
+            while i < ps.count {
+                var last = i
+                if shown[ps[i].lowerBound] != " " {
+                    guard n < c.count else { break }
+                    last += 2 * (c[n] - 1)
+                    n += 1
+                }
+                guard last < ps.count else { break }
+                rs.append(ps[i].lowerBound..<ps[last].upperBound)
+                i = last + 1
+            }
+            if i == ps.count && rs.count == typed.count { out.append(rs) }
+        }
+        return out
+    }
+
     private func isPiece(_ r: Range<Int>) -> Bool {
         guard !r.isEmpty, r.upperBound <= typed.count else { return false }
         let space = typed[r.lowerBound] == " "
@@ -2300,22 +2297,18 @@ final class Typist {
             if ch.range == r { return false }
             for (i, c) in zip(ch.range, ch.text) where r.contains(i) { fixed[i - r.lowerBound] = String(c) }
         }
+        let all = Keys.map.hand == .all
+        let shiftOne = all && fixed.count == 1 && fixed[0].map { $0 == Keys.map.shiftedColumns[keys[0]] && $0.allSatisfy(Self.isShifted) } == true
+        if fixed.count == keys.count && fixed.values.allSatisfy({ $0.count == 1 }) && !shiftOne && !(all && capsWord(r)) { return false }
         if capsWord(r), !chosen.contains(where: { $0.exact && $0.range.overlaps(r) }), !text.contains(where: \.isLowercase),
            Self.exactCase(keys: keys, text: text.map { Character($0.lowercased()) }, shiftFirst: false) { return true }
-        let shiftFirst = fixed.count == 1 && fixed[0].map(Self.isShiftSet) == true
+        let shiftFirst = fixed.count == 1 && fixed[0].map(Self.isShiftSet) == true || shiftOne
         if (fixed.isEmpty || shiftFirst) && Self.exactCase(keys: keys, text: text, shiftFirst: shiftFirst) { return true }
         return Self.shiftKept(keys: keys, shifted: fixed, text: text, marks: true)
     }
 
     func capsWord(_ r: Range<Int>) -> Bool {
-        r.allSatisfy { capsStamps.contains(stamps[$0]) && allowed[$0] == Keys.capsColumns[typed[$0]] }
-    }
-
-    private func readsMore(_ text: [Character], than w0: [Character]) -> Bool {
-        let w = Self.unsplit(w0)
-        let keys = w.map { Keys.keyOf[$0] ?? $0 }
-        return settings.slips && settings.exactShift && Self.slipOK(keys: keys, text: text)
-            && Self.shiftKept(keys: keys, shifted: Dictionary(uniqueKeysWithValues: w.enumerated().map { ($0.offset, String($0.element)) }), text: text)
+        r.allSatisfy { capsStamps.contains(stamps[$0]) && allowed[$0] == Keys.map.capsColumns[typed[$0]] }
     }
 
     private func splitReading(_ r: Range<Int>, _ text: [Character]) -> Bool {
@@ -2335,7 +2328,7 @@ final class Typist {
         let d = shown.count - typed.count
         guard d > 0 else { return d == 0 ? typed.map { _ in 1 } : nil }
         guard d <= typed.count else { return nil }
-        let keys = shown.map { $0.map { Keys.keyOf[$0] ?? $0 } }
+        let keys = shown.map { $0.map { Keys.map.keyOf[$0] ?? $0 } }
         var best: [Int: (miss: Int, counts: [Int])] = [0: (0, [])]
         for (j, k) in typed.enumerated() {
             var new: [Int: (miss: Int, counts: [Int])] = [:]
@@ -2351,6 +2344,39 @@ final class Typist {
             best = new
         }
         return best[d]?.counts
+    }
+
+    static func allCounts(_ typed: [[Character]], _ shown: [[Character]], cap: Int = 8) -> [[Int]] {
+        let d = shown.count - typed.count
+        guard d > 0 else { return d == 0 ? [typed.map { _ in 1 }] : [] }
+        guard d <= typed.count else { return [] }
+        let keys = shown.map { $0.map { Keys.map.keyOf[$0] ?? $0 } }
+        var found: [(miss: Int, counts: [Int])] = []
+        var c: [Int] = []
+        func go(_ j: Int, _ e: Int, _ miss: Int) {
+            guard found.count < 256 else { return }
+            if j == typed.count {
+                if e == d { found.append((miss, c)) }
+                return
+            }
+            let i = j + e
+            if i < shown.count {
+                c.append(1)
+                go(j + 1, e, miss + (keys[i] == typed[j] ? 0 : 1))
+                c.removeLast()
+            }
+            if e < d, i + 1 < shown.count, keys[i] + keys[i + 1] == typed[j] {
+                c.append(2)
+                go(j + 1, e + 1, miss)
+                c.removeLast()
+            }
+        }
+        go(0, 0, 0)
+        found.sort { $0.miss != $1.miss ? $0.miss < $1.miss : $0.counts.lexicographicallyPrecedes($1.counts) }
+        var out: [[Int]] = []
+        if let first = counts(typed, shown) { out.append(first) }
+        for f in found where out.count < cap && !out.contains(f.counts) { out.append(f.counts) }
+        return out
     }
 
     static func isShifted(_ c: Character) -> Bool {
@@ -2388,7 +2414,7 @@ final class Typist {
         if lone { shifted[0] = nil }
         let n = keys.count, m = text.count, no = 3
         let plain = text.enumerated().map { !isShifted($0.element) || keys.contains($0.element) || lone && $0.offset == 0 }
-        let own = text.map { Keys.keyOf[$0] ?? $0 }
+        let own = text.map { Keys.map.keyOf[$0] ?? $0 }
         var d = [[Int]](repeating: [Int](repeating: no, count: m + 1), count: n + 1)
         for i in 0...n {
             for j in 0...m {
@@ -2417,7 +2443,7 @@ final class Typist {
         guard !text.isEmpty, keys.count <= 40, abs(text.count - keys.count) <= 2,
               !text.contains(where: { $0 == " " || $0 == "\n" || $0 == "\t" }),
               text.allSatisfy({ Keys.typeable.contains($0) || keys.contains($0) }) else { return false }
-        return distance(text.map { Keys.keyOf[$0] ?? $0 }, keys) <= 2
+        return distance(text.map { Keys.map.keyOf[$0] ?? $0 }, keys) <= 2
     }
 
     static func distance(_ a: [Character], _ b: [Character]) -> Int {
@@ -2466,7 +2492,7 @@ final class Typist {
             if a == r.lowerBound, let ch = chosen.first(where: { $0.range == r && !$0.exact }) {
                 for c in Self.unsplit(ch.text).map(Self.plain) {
                     fixed[keys.count] = String(c)
-                    keys.append(Keys.keyOf[c] ?? c)
+                    keys.append(Keys.map.keyOf[c] ?? c)
                 }
                 free.append(.init(keys: r, from: a, at: start..<keys.count, asText: true, held: ch.text))
                 continue
@@ -2488,18 +2514,9 @@ final class Typist {
         }
         let own = fieldText()
         let before = cs == 0 ? own?.before ?? [] : []
-        var req = DecodeRequest(context: before + screen[cs..<fs].map(Self.plain), typed: keys, fixed: fixed, slips: settings.slips,
+        let req = DecodeRequest(context: before + screen[cs..<fs].map(Self.plain), typed: keys, fixed: fixed, slips: settings.slips,
                                 split: asksSplit, run: runsEnded, recent: recent, exactShift: settings.exactShift, capsLock: caps,
                                 runOffset: f, fieldBefore: before.count, after: own?.after ?? [])
-        if !against.isEmpty {
-            let words = Composer.words(typed)
-            for a in against where a.place < words.count {
-                let r = words[a.place]
-                guard Array(typed[r]) == a.keys, let w = free.first(where: { $0.keys == r && $0.from == r.lowerBound && !$0.asText })
-                else { continue }
-                req.against.append(Against(at: w.at, text: String(a.text)))
-            }
-        }
         return Plan(request: req, frozen: f, pieces: pieces, free: free, stamps: stamps)
     }
 
@@ -2535,38 +2552,61 @@ final class Typist {
         return j
     }
 
-    static func split(_ text: String, like plan: Plan) -> [[Character]]? {
+    static func splits(_ text: String, like plan: Plan) -> [[[Character]]] {
         let t = Array(text)
-        guard let ps = pieces(t, for: plan.free.map { Array(plan.request.typed[$0.at]) }) else { return nil }
-        var out: [[Character]] = []
-        for (p, f) in zip(ps, plan.free) {
-            let o = Array(t[p])
-            let wantSpace = plan.request.typed[f.at.lowerBound] == " "
-            guard (o[0] == " ") == wantSpace, !wantSpace || o.count == f.at.count else { return nil }
-            out.append(o)
+        var out: [[[Character]]] = []
+        for ps in allPieces(t, for: plan.free.map { Array(plan.request.typed[$0.at]) }) {
+            var words: [[Character]] = []
+            for (p, f) in zip(ps, plan.free) {
+                let o = Array(t[p])
+                let wantSpace = plan.request.typed[f.at.lowerBound] == " "
+                guard (o[0] == " ") == wantSpace, !wantSpace || o.count == f.at.count else { break }
+                words.append(o)
+            }
+            if words.count == plan.free.count { out.append(words) }
         }
         return out
     }
 
-    private func hold(_ c: Character, at i: Int) -> Character {
-        for ch in chosen where ch.exact && ch.range.contains(i) { return ch.text[i - ch.range.lowerBound] }
-        if let a = allowed[i] { return Composer.pick(c, from: a) }
-        if settings.exactShift, let set = Keys.columns[typed[i]] {
-            if set.contains(c) { return c }
-            let u = Self.unshifted(c)
-            return set.contains(u) ? u : Keys.own(typed[i])
+    private func screenFor(_ text: String, _ plan: Plan) -> [Part]? {
+        for (n, words) in Self.splits(text, like: plan).enumerated() {
+            guard let target = build(plan, words) else { continue }
+            if n > 0 { onCount?("decoding-lined-up-again") }
+            return target
         }
-        if let set = Keys.candidates[typed[i]] { return set.contains(c) ? c : Keys.own(typed[i]) }
-        return Keys.own(typed[i])
+        return nil
     }
 
-    private func own(_ i: Int) -> Character { hold(allowed[i]?.first ?? Keys.own(typed[i]), at: i) }
+    private func hold(_ c: Character, at i: Int) -> Character {
+        for ch in chosen where ch.exact && ch.range.contains(i) { return ch.text[i - ch.range.lowerBound] }
+        if let a = allowed[i] {
+            let p = Composer.pick(c, from: a)
+            guard a.count > 1, p == a.first, !p.isLetter, !p.isNumber, !a.contains(c), !a.contains(Keys.shift(c)),
+                  let l = a.first(where: { $0.isLetter }) else { return p }
+            return l
+        }
+        if settings.exactShift, let set = Keys.map.columns[typed[i]] {
+            if set.contains(c) { return c }
+            let u = Self.unshifted(c)
+            return set.contains(u) ? u : unheld(i)
+        }
+        if let set = Keys.map.candidates[typed[i]] { return set.contains(c) ? c : unheld(i) }
+        return unheld(i)
+    }
+
+    private func unheld(_ i: Int) -> Character {
+        let o = Keys.ownTyped(typed[i])
+        guard !o.isLetter, !o.isNumber else { return o }
+        return Keys.map.columns[typed[i]]?.first(where: { $0.isLetter }) ?? o
+    }
+
+    private func own(_ i: Int) -> Character { hold(allowed[i]?.first ?? Keys.ownTyped(typed[i]), at: i) }
 
     private func echo(_ i: Int) -> Character {
         let c = own(i)
         guard !c.isLetter, !c.isNumber, !chosen.contains(where: { $0.exact && $0.range.contains(i) }) else { return c }
         if let a = allowed[i], a.count < 2 { return c }
-        return (allowed[i] ?? Keys.columns[typed[i]])?.first(where: { $0.isLetter }) ?? c
+        return (allowed[i] ?? Keys.map.columns[typed[i]])?.first(where: { $0.isLetter }) ?? c
     }
 
     private func fromDecoder(_ o: [Character], _ r: Range<Int>, _ a: Int) -> Part? {
@@ -2600,8 +2640,7 @@ final class Typist {
                 continue
             }
             if a == r.lowerBound, let ch = chosen.first(where: { $0.range == r }) {
-                if let o, let held = f.held, Self.unsplit(o) != Self.unsplit(held).map(Self.plain),
-                   !readsMore(o, than: held.map(Self.plain)) { return nil }
+                if let o, let held = f.held, Self.unsplit(o) != Self.unsplit(held).map(Self.plain) { return nil }
                 result.append(Part(keys: r, shown: ch.text, whole: !ch.exact))
                 continue
             }
@@ -2684,7 +2723,7 @@ final class Typist {
             if let answer {
                 let text: String? = plan.request.typed.last != "\n" ? answer
                     : answer.last == "\n" ? String(answer.dropLast()) : nil
-                target = text.flatMap { Self.split($0, like: plan) }.flatMap { build(plan, $0) }
+                target = text.flatMap { screenFor($0, plan) }
                 if target == nil { onCount?("decoding-unusable") }
             }
             if let t = target, crosses(t, unseenWall) {
@@ -2731,7 +2770,7 @@ final class Typist {
             if ours { note(.late, "held", answered: true) }
             return
         }
-        guard let target = Self.split(text, like: plan).flatMap({ build(plan, $0) }) else {
+        guard let target = screenFor(text, plan) else {
             onCount?("decoding-unusable")
             if ours { note(.late, "unusable", answered: true) }
             return

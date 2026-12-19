@@ -175,6 +175,8 @@ class Live(SD.Search):
     _idling = False
     taus = None
     space = False
+    against = None
+    AGAINST = 0.0
     _seps = None
     _inword = None
     _seen = None
@@ -901,7 +903,53 @@ class Live(SD.Search):
             out = []
         return sorted(out, key=lambda x: -x[1])
 
+    def set_against(self, spans, codes):
+        want = {}
+        if spans and self.AGAINST > 0:
+            ws, pos, n, at = (words_of_keys(list(codes)), 0, -1, {})
+            for j, (sep, k) in enumerate(ws):
+                pos += 1 if sep else 0
+                a, pos = (pos, pos + len(k))
+                if j < len(ws) - 1 and (sep, k) == ('', []) or (j == len(ws) - 1 and (not k)):
+                    continue
+                n += 1
+                at[a, pos] = n
+            for s, e, t in spans:
+                i = at.get((s, e))
+                if i is not None:
+                    want.setdefault(i, set()).add(t)
+        new = {i: frozenset(t) for i, t in want.items()} or None
+        if new == self.against:
+            return
+        old, now = (self.against or {}, new or {})
+        k = min((i for i in set(old) | set(now) if old.get(i) != now.get(i)))
+        for key in [key for key in self.states if len(key) > k]:
+            del self.states[key]
+        self.job, self.other, self._steps, self._next, self._disp = (None, None, None, None, None)
+        self.against = new
+
+    def _charged(self, S, texts):
+        last = lambda t: t[max(t.rfind(' '), t.rfind('\n')) + 1:]
+        if not any((last(h.text) in texts for h in S.pool)):
+            return
+        pool = []
+        for h in S.pool:
+            if last(h.text) in texts:
+                h = _copy(h)
+                h.b -= self.AGAINST
+            pool.append(h)
+        pool.sort(key=lambda h: -h.b)
+        S.pool = pool
+        if S.own is not None:
+            S.own = {t: b - self.AGAINST if last(t) in texts else b for t, b in S.own.items()}
+        if S.result:
+            S.result = sorted(((v - self.AGAINST if last(t) in texts else v, t, lang, k) for v, t, lang, k in S.result), reverse=True)
+
     def _keep(self, key, S):
+        if self.against:
+            texts = self.against.get(len(key) - 1)
+            if texts:
+                self._charged(S, texts)
         self.states[key] = S
         self.states.move_to_end(key)
         while len(self.states) > self.keep:

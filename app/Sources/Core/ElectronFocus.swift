@@ -105,7 +105,7 @@ enum ElectronFocus {
 }
 
 struct GeckoWake {
-    static let apps: Set<String> = ["org.mozilla.firefox", "org.mozilla.thunderbird"]
+    static let apps: Set<String> = FrontGate.guarded.union(["org.mozilla.firefox"])
     static let again: TimeInterval = 1
     static let tries = 10
     static let silentAgain: TimeInterval = 10

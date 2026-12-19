@@ -1,6 +1,7 @@
 # Typing slips on the home row (a key once too often or too few, a neighbour's key): the noise model's shared parts.
 import random
 import sys
+from homerow import keymap as _KM
 from homerow.keymap import HOME_KEYS
 ROW = 'asetgynioh'
 INDEX_PAIRS = {frozenset('tg'), frozenset('yn')}
@@ -18,6 +19,12 @@ def pair_kind(a, b):
         return 'cross'
     return 'adjacent'
 NEIGHBOURS = {k: [ROW[j] for j in (i - 1, i + 1) if 0 <= j < len(ROW)] for i, k in enumerate(ROW)}
+if getattr(_KM, 'HAND', ''):
+    from homerow import hands as _H
+    NEIGHBOURS = {k: [] for k in HOME_KEYS}
+    NEIGHBOURS.update(_H.neighbours([k for k in HOME_KEYS if _KM.CANDIDATES[k]]))
+    INDEX_PAIRS = INDEX_PAIRS | {frozenset((_H.NAMES[r][a], _H.NAMES[r][b])) for r in range(3) for a, b in ((3, 4), (5, 6))}
+    ROW = HOME_KEYS
 assert set(ROW) == set(HOME_KEYS)
 
 def _options(word):

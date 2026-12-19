@@ -18,6 +18,7 @@ struct ShiftPair {
     private var lastStep: (press: TimeInterval, leftFirst: Bool, back: Bool)?
     private(set) var back = false
     private(set) var stepGap: TimeInterval?
+    private(set) var spaceShift: UInt16?
 
     mutating func shift(_ code: UInt16, down isDown: Bool, at time: TimeInterval) -> Gesture? {
         guard code == Keys.leftShift || code == Keys.rightShift else { return nil }
@@ -29,7 +30,7 @@ struct ShiftPair {
                 let other = code == Keys.leftShift ? Keys.rightShift : Keys.leftShift
                 bothSince = time
                 gap = max(0, time - (downAt[other] ?? time))
-                leftFirst = other == Keys.leftShift
+                leftFirst = other == Keys.leftShift || spaceShift != nil
                 keyDuring = false
                 noCapital = true
             }
@@ -69,6 +70,23 @@ struct ShiftPair {
 
     var gesture: Bool { bothSince != nil }
 
+    func spaceFor(at time: TimeInterval) -> UInt16? {
+        guard spaceShift == nil, down.count == 1, let held = down.first, clean, let at = downAt[held],
+              time - at + 1e-6 >= holdTime else { return nil }
+        return held == Keys.leftShift ? Keys.rightShift : Keys.leftShift
+    }
+
+    mutating func spaceDown(at time: TimeInterval) -> UInt16? {
+        guard let other = spaceFor(at: time) else { return nil }
+        spaceShift = other
+        return other
+    }
+
+    mutating func spaceUp() -> UInt16? {
+        defer { spaceShift = nil }
+        return spaceShift
+    }
+
     mutating func key() {
         clean = false
         lastStep = nil
@@ -92,6 +110,7 @@ struct ShiftPair {
         lastStep = nil
         back = false
         stepGap = nil
+        spaceShift = nil
     }
 
     static func bin(_ seconds: TimeInterval) -> String {

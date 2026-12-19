@@ -80,6 +80,8 @@ enum Keys {
 
     static func own(_ c: Character) -> Character { homeChar[c] ?? c }
 
+    static func ownTyped(_ c: Character) -> Character { map.own[c] ?? own(c) }
+
     static let shiftedColumns: [Character: String] = {
         var m: [Character: String] = [:]
         for (key, chars) in columns {
@@ -130,4 +132,125 @@ enum Keys {
     static let table: [UInt16: (Character, Character)] = layoutName == "norman" ? norman : qwerty
 
     static let typeable: Set<Character> = Set(table.values.flatMap { [$0.0, $0.1] })
+}
+
+enum Hand: String {
+    case right, left, all
+
+    init?(setting: String?) {
+        guard let s = setting?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(), let h = Hand(rawValue: s) else {
+            return nil
+        }
+        self = h
+    }
+}
+
+struct KeyMap: Equatable {
+    var hand: Hand?
+    var home: [UInt16: Character]
+    var homeKeys: Set<Character>
+    var columns: [Character: String]
+    var keyOf: [Character: Character]
+    var candidates: [Character: Set<Character>]
+    var shiftedColumns: [Character: String]
+    var capsColumns: [Character: String]
+    var capitalSets: Set<String>
+    var own: [Character: Character]
+
+    static let ten = KeyMap(hand: nil, home: Keys.home, homeKeys: Keys.homeKeys, columns: Keys.columns, keyOf: Keys.keyOf,
+                            candidates: Keys.candidates, shiftedColumns: Keys.shiftedColumns, capsColumns: Keys.capsColumns,
+                            capitalSets: Keys.capitalSets, own: [:])
+
+    static let grids: [String: [String]] = [
+        "qwerty": ["qwertyuiop", "asdfghjkl;", "zxcvbnm,./"],
+        "norman": ["qwdfkjurl;", "asetgynioh", "zxcvbpm,./"],
+    ]
+    static let codes: [[UInt16]] = [
+        [12, 13, 14, 15, 17, 16, 32, 34, 31, 35],
+        [0, 1, 2, 3, 5, 4, 38, 40, 37, 41],
+        [6, 7, 8, 9, 11, 45, 46, 43, 47, 44],
+    ]
+
+    static func grid(_ layout: String, hand: Hand?) -> KeyMap {
+        let rows = (grids[layout] ?? grids["norman"]!).map(Array.init)
+        let names = grids["norman"]!.map(Array.init)
+        var columns: [Character: String] = [:], home: [UInt16: Character] = [:], own: [Character: Character] = [:]
+        if hand == .all {
+            for r in 0..<3 {
+                for j in 0..<10 {
+                    columns[names[r][j]] = String(rows[r][j])
+                    home[codes[r][j]] = names[r][j]
+                    own[names[r][j]] = rows[r][j]
+                }
+            }
+        } else if let hand {
+            for r in 0..<3 {
+                for j in hand == .left ? 0..<5 : 5..<10 {
+                    columns[names[r][j]] = String([rows[r][j], rows[r][9 - j]])
+                    home[codes[r][j]] = names[r][j]
+                    own[names[r][j]] = rows[r][j]
+                }
+            }
+        } else {
+            for j in 0..<10 {
+                columns[names[1][j]] = String([rows[0][j], rows[1][j], rows[2][j]]) + (j == 9 ? "'" : "")
+                home[codes[1][j]] = names[1][j]
+                own[names[1][j]] = rows[1][j]
+            }
+        }
+        return KeyMap(hand: hand, home: home, columns: columns, own: own)
+    }
+
+    static func chosen(hand setting: String?, layout: String) -> KeyMap {
+        Hand(setting: setting).map { grid(layout, hand: $0) } ?? ten
+    }
+}
+
+extension KeyMap {
+    init(hand: Hand?, home: [UInt16: Character], columns: [Character: String], own: [Character: Character]) {
+        var keyOf: [Character: Character] = [:]
+        for (key, chars) in columns {
+            for c in chars {
+                keyOf[c] = key
+                if c.isLetter { keyOf[Character(c.uppercased())] = key }
+            }
+        }
+        for (s, base) in Keys.shifted { keyOf[s] = keyOf[base] }
+        var candidates: [Character: Set<Character>] = [:]
+        for (c, key) in keyOf { candidates[key, default: []].insert(c) }
+        var shifted: [Character: String] = [:], caps: [Character: String] = [:]
+        for (key, chars) in columns {
+            let k = own[key] ?? key
+            var s = String(Keys.shift(k)), l = String(k.isLetter ? Keys.shift(k) : k)
+            for c in chars where c != k {
+                s.append(Keys.shift(c))
+                l.append(c.isLetter ? Keys.shift(c) : c)
+            }
+            shifted[key] = s
+            caps[key] = l
+        }
+        self.init(hand: hand, home: home, homeKeys: Set(home.values), columns: columns, keyOf: keyOf, candidates: candidates,
+                  shiftedColumns: shifted, capsColumns: caps, capitalSets: Set(shifted.values).union(caps.values),
+                  own: hand == nil ? [:] : own)
+    }
+}
+
+extension Keys {
+    static var map = chosen()
+
+    static func chosen() -> KeyMap {
+        let all = UserDefaults.standard.integer(forKey: "keys") == 26
+        return KeyMap.chosen(hand: all ? Hand.all.rawValue : UserDefaults.standard.string(forKey: "hand"), layout: layoutName)
+    }
+
+    static func keep(all: Bool) {
+        if all { UserDefaults.standard.set(26, forKey: "keys") } else { UserDefaults.standard.removeObject(forKey: "keys") }
+    }
+
+    static var handSet: Hand? { Hand(setting: UserDefaults.standard.string(forKey: "hand")) }
+
+    static let leftOption: UInt16 = 58
+    static let rightOption: UInt16 = 61
+
+    static func onOffOption(_ hand: Hand?) -> UInt16 { hand == .left ? leftOption : rightOption }
 }

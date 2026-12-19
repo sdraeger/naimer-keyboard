@@ -6,7 +6,7 @@ Naimer Keyboard's own code is under the PolyForm Noncommercial License 1.0.0 ([L
 
 **The language model.** Built with Llama. Meta's Llama 3.2 1B, converted to 8 bits for MLX, with nothing trained on top of it; it is the release `llama-3.2-1b-8bit` of this repository. Llama 3.2 is licensed under the Llama 3.2 Community License, Copyright © Meta Platforms, Inc. All Rights Reserved. The license (`LICENSE`) and the notice (`NOTICE`) are part of that release and are installed beside the model. Its use is subject to Meta's [acceptable use policy](https://www.llama.com/llama3_2/use-policy).
 
-**The lists beside the decoder** (in the runtime of each release; their checksums are in [docs/DATA.md](docs/DATA.md), and each file names its sources: in its first lines, or in `source` inside the two slip tables):
+**The lists beside the decoder** (in the runtime of each release; their checksums are in [docs/DATA.md](docs/DATA.md), and each file names its sources: in its first lines, or in `source` inside the slip tables):
 
 | File | What | Made from | Licence |
 |---|---|---|---|
@@ -18,6 +18,7 @@ Naimer Keyboard's own code is under the PolyForm Noncommercial License 1.0.0 ([L
 | `homerow/sentence/dictionary.txt` | the words of a dictionary | the American English list of [SCOWL](http://wordlist.aspell.net/), Copyright 2000-2011 by Kevin Atkinson | SCOWL's copyright and permission notices, in `dictionary.COPYRIGHT` beside it |
 | `homerow/sentence/sliptab.json` | how often each key is mistyped, by its column and place in the word | the [136M Keystrokes data set](https://userinterfaces.aalto.fi/136Mkeystrokes/) (Dhakal, Feit, Kristensson and Oulasvirta, ["Observations on Typing from 136 Million Keystrokes"](https://doi.org/10.1145/3173574.3174220), CHI 2018, Aalto University), counted from 82,674 of its typists (the accuracy numbers in [docs/ACCURACY.md](docs/ACCURACY.md) use others); the space bar's rates from WildChat-4.8M | the 136M Keystrokes data set: "free to use ... for non-commercial use in your own research or projects with attribution to the authors"; the space bar's rates: ODC Attribution License |
 | `homerow/sentence/slipctx.npz` | the same slips by context (the keys typed before, the pace): counts and fitted strengths only, no text | the 136M Keystrokes data set | as above |
+| `homerow/sentence/sliptab-all.json`, `sliptab-left.json`, `sliptab-right.json` and `slipctx-all.npz`, `slipctx-left.npz`, `slipctx-right.npz` | the two tables above, counted for 26 keys and for one hand | as above | as above |
 
 Because the typing-slip rates may be used only for non-commercial purposes, Naimer Keyboard as a whole is for non-commercial use.
 

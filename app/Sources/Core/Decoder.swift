@@ -42,6 +42,7 @@ struct RunNextEntry: Equatable {
 protocol DecoderClient: AnyObject {
     var isReady: Bool { get }
     var isStarting: Bool { get }
+    var handUnfit: Bool { get }
     var givesFinals: Bool { get }
     var givesPauseFinals: Bool { get }
     var readsCapsLock: Bool { get }
@@ -65,6 +66,7 @@ protocol DecoderClient: AnyObject {
 }
 
 extension DecoderClient {
+    var handUnfit: Bool { false }
     func above(_ send: AboveSend, app: String?, kind: String?) {}
     func ahead(_ request: DecodeRequest, kind: String, app: String?) -> Bool { false }
     func aheadText(_ request: DecodeRequest, kind: String?, app: String?) -> Bool { false }
@@ -102,6 +104,32 @@ final class ServerDecoder: DecoderClient {
     static let bootstrap = "import ctypes, sys; c = ctypes.CDLL(None); getattr(c, 'setpriority', lambda *a: 0)(6, 0, 2); "
         + "getattr(c, 'pthread_set_qos_class_self_np', lambda *a: 0)(0x19, 0); from homerow.server import main; main(sys.argv[1:])"
     static var launcher: String?
+
+    enum HandFit: String, Equatable {
+        case fits
+        case noHand = "no-hand"
+        case otherHand = "other-hand"
+        case otherKeys = "other-keys"
+        case unasked
+    }
+
+    static func handFit(app: Hand?, keys: Set<Character>, line: [String: Any]) -> HandFit {
+        let said = line["hand"] as? [String: Any]
+        guard let app else { return said == nil ? .fits : .unasked }
+        guard let said else { return .noHand }
+        guard said["hand"] as? String == app.rawValue else { return .otherHand }
+        guard let k = said["keys"] as? String, Set(k) == keys else { return .otherKeys }
+        return .fits
+    }
+
+    static func environment(hand: Hand?) -> [String: String] {
+        var e = [
+            "HOME": NSHomeDirectory(), "PATH": "/usr/bin:/bin:/usr/sbin:/sbin", "LANG": "en_US.UTF-8",
+            "PYTHONDONTWRITEBYTECODE": "1", "PYTHONUNBUFFERED": "1",
+        ]
+        if let hand { e["HOMEROW_HAND"] = hand.rawValue }
+        return e
+    }
     static let launchFailedStatus: Int32 = 127
     static var readersRunning: Int { readersLock.lock(); defer { readersLock.unlock() }; return readers }
     private static var readers = 0
@@ -116,6 +144,7 @@ final class ServerDecoder: DecoderClient {
 
     private(set) var config: Config
     private var runningFingerprint: String?
+    private var startedHand: Hand?
     private var learnKept: [(text: String, corrected: [(Int, String)], ended: Bool, filed: Bool)] = []
     static let learnKeep = 500
     private var learnFromFile = false
@@ -170,6 +199,8 @@ final class ServerDecoder: DecoderClient {
     static let failLimit = 5
     static let notReadyStatus: Int32 = 4
     private var notReady = false
+    private var handSaid: HandFit?
+    private var handRestarted = false
     private var startedAt: TimeInterval = 0
     private var heard: TimeInterval = 0
     private var hungEnded = false
@@ -188,7 +219,12 @@ final class ServerDecoder: DecoderClient {
     init(config: Config) { self.config = config }
 
     var isReady: Bool { lock.lock(); defer { lock.unlock() }; return ready }
-    var isStarting: Bool { lock.lock(); defer { lock.unlock() }; return !ready && (process?.isRunning ?? false) }
+    var isStarting: Bool {
+        lock.lock(); defer { lock.unlock() }
+        return !ready && (handSaid ?? .fits) == .fits && (process?.isRunning ?? false)
+    }
+    var handUnfit: Bool { lock.lock(); defer { lock.unlock() }; return (handSaid ?? .fits) != .fits }
+    var handState: HandFit? { lock.lock(); defer { lock.unlock() }; return process == nil ? nil : handSaid }
     var givesFinals: Bool { lock.lock(); defer { lock.unlock() }; return ready && finalsOn }
     var givesPauseFinals: Bool { lock.lock(); defer { lock.unlock() }; return ready && pauseFinalsOn }
     var readsCapsLock: Bool { lock.lock(); defer { lock.unlock() }; return ready && capsLockOn }
@@ -202,10 +238,14 @@ final class ServerDecoder: DecoderClient {
         if let p = process, p.isRunning, !stopping { return }
         let t = ProcessInfo.processInfo.systemUptime
         failures = fresh ? [] : failures.filter { t - $0 < 600 }
-        if fresh { notReady = false }
+        if fresh {
+            notReady = false
+            handRestarted = false
+        }
         if notReady || failures.count >= Self.failLimit { return }
         stopping = false
         ready = false
+        handSaid = nil
         errTail = Data()
         let p = Process()
         if let launcher = Self.launcher {
@@ -219,14 +259,12 @@ final class ServerDecoder: DecoderClient {
         let folder = Self.runtimeFolder(repo: config.repo)
         let fp = Self.fingerprint(config, folder: folder)
         p.currentDirectoryURL = URL(fileURLWithPath: folder)
-        var env = [
-            "HOME": NSHomeDirectory(), "PATH": "/usr/bin:/bin:/usr/sbin:/sbin", "LANG": "en_US.UTF-8",
-            "PYTHONDONTWRITEBYTECODE": "1", "PYTHONUNBUFFERED": "1",
-        ]
+        var env = Self.environment(hand: Keys.map.hand)
         if let modelPath = config.modelPath, !modelPath.isEmpty {
             env["HOMEROW_SENT_MODEL"] = modelPath
         }
         p.environment = env
+        startedHand = Keys.map.hand
         let inPipe = Pipe(), outPipe = Pipe(), errPipe = Pipe()
         p.standardInput = inPipe
         p.standardOutput = outPipe
@@ -318,15 +356,17 @@ final class ServerDecoder: DecoderClient {
         let isReadyNow = ready
         let was = runningFingerprint
         let since = startedAt
+        let forHand = startedHand
         let sameConfig = config == c
         lock.unlock()
-        func again(_ why: AtOn) -> (AtOn, Double) {
-            if running { stop() }
+        func again(_ why: AtOn, wait: TimeInterval = 1) -> (AtOn, Double) {
+            if running { stop(wait: wait) }
             lock.lock(); config = c; lock.unlock()
             start(fresh: true)
             return (why, 0)
         }
         guard running else { return again(.notRunning) }
+        guard forHand == Keys.map.hand else { return again(.changed, wait: isReadyNow ? 1 : 0) }
         guard sameConfig, was == Self.fingerprint(c, folder: Self.runtimeFolder(repo: c.repo)) else { return again(.changed) }
         guard isReadyNow else {
             return ProcessInfo.processInfo.systemUptime - since > loadingLimit ? again(.loadingTooLong) : (.stillLoading, 0)
@@ -339,7 +379,7 @@ final class ServerDecoder: DecoderClient {
         return (.kept, (ProcessInfo.processInfo.systemUptime - t) * 1000)
     }
 
-    func stop() {
+    func stop(wait: TimeInterval = 1) {
         lock.lock()
         stopping = true
         let p = process, h = input
@@ -349,7 +389,7 @@ final class ServerDecoder: DecoderClient {
         let kids = p.map { Memory.children(of: $0.processIdentifier) } ?? []
         if let h { writer.async { try? h.close() } }
         guard let p else { return }
-        let deadline = Date().addingTimeInterval(1)
+        let deadline = Date().addingTimeInterval(wait)
         while p.isRunning && Date() < deadline { usleep(20_000) }
         if p.isRunning {
             kill(p.processIdentifier, SIGKILL)
@@ -442,6 +482,18 @@ final class ServerDecoder: DecoderClient {
                 continue
             }
             if obj["ready"] as? Bool == true {
+                let fit = Self.handFit(app: Keys.map.hand, keys: Keys.map.homeKeys, line: obj)
+                lock.lock()
+                let again = fit == .unasked && !handRestarted
+                if again { handRestarted = true }
+                handSaid = again ? nil : fit
+                lock.unlock()
+                if fit != .fits {
+                    let code: Double = fit == .noHand ? 1 : fit == .otherHand ? 2 : fit == .otherKeys ? 3 : 4
+                    onEvent?("decoder-hand-unfit", [("fit", code), ("restart", again ? 1 : 0)])
+                    if again { DispatchQueue.main.async { [weak self] in self?.startAgainForHand(child) } }
+                    continue
+                }
                 lock.lock()
                 learnOff = false
                 aboveOff = false
@@ -550,6 +602,15 @@ final class ServerDecoder: DecoderClient {
             out.append(FinalWord(start: a, end: b, text: t))
         }
         return out
+    }
+
+    private func startAgainForHand(_ child: Process) {
+        lock.lock()
+        let current = process === child
+        lock.unlock()
+        guard current else { return }
+        stop()
+        start()
     }
 
     private func becameReady(_ child: Process) {

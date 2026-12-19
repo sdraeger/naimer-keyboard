@@ -1,18 +1,29 @@
-# The ten home-row keys and the characters each one stands for, on QWERTY or Norman.
+# The ten home-row keys and the characters each one stands for, on QWERTY or Norman, or one hand's 15 keys, or all 26 letters'.
 import os
+import sys
 QWERTY = {'a': 'qaz', 's': 'wsx', 'e': 'edc', 't': 'rfv', 'g': 'tgb', 'y': 'yhn', 'n': 'ujm', 'i': 'ik,', 'o': 'ol.', 'h': "p;/'"}
 NORMAN = {'a': 'qaz', 's': 'wsx', 'e': 'dec', 't': 'ftv', 'g': 'kgb', 'y': 'jyp', 'n': 'unm', 'i': 'ri,', 'o': 'lo.', 'h': ";h/'"}
 
-def _layout():
-    v = os.environ.get('HOMEROW_LAYOUT', '').strip().lower()
+def _setting(env, name):
+    v = os.environ.get(env, '').strip().lower()
     if not v:
         try:
-            p = os.path.join(os.path.expanduser(os.environ.get('NAIMER_SUPPORT') or '~/Library/Application Support/Naimer Keyboard'), 'layout')
+            p = os.path.join(os.path.expanduser(os.environ.get('NAIMER_SUPPORT') or '~/Library/Application Support/Naimer Keyboard'), name)
             v = open(p, encoding='utf-8').read().strip().lower()
         except OSError:
             v = ''
-    return 'norman' if v == 'norman' else 'qwerty'
+    return v
+
+def _layout():
+    return 'norman' if _setting('HOMEROW_LAYOUT', 'layout') == 'norman' else 'qwerty'
+
+def _hand():
+    v = os.environ.get('HOMEROW_HAND', '').strip().lower()
+    if v not in ('', 'right', 'left', 'all', 'both'):
+        sys.stderr.write('homerow: the hand %s (HOMEROW_HAND) is not a value it takes: both hands (right, left, all or both)\n' % v)
+    return v if v in ('right', 'left', 'all') else ''
 LAYOUT = _layout()
+HAND = _hand()
 COLUMNS = dict(NORMAN if LAYOUT == 'norman' else QWERTY)
 SHIFTED = {':': ';', '?': '/', '"': "'", '<': ',', '>': '.'}
 HOME_KEYS = 'asetgynioh'
@@ -27,6 +38,11 @@ for _shifted, _base in SHIFTED.items():
 CANDIDATES = {k: '' for k in HOME_KEYS}
 for _c, _key in KEY_OF.items():
     CANDIDATES[_key] += _c
+if HAND:
+    from homerow import hands as _hands
+    _t = _hands.tables(_hands.hand_columns(LAYOUT, HAND, 'all'))
+    COLUMNS, SHIFTED, HOME_KEYS, KEY_OF, CANDIDATES = (_t[k] for k in ('COLUMNS', 'SHIFTED', 'HOME_KEYS', 'KEY_OF', 'CANDIDATES'))
+    os.environ.update(_hands.HAND_ENV)
 
 def encode(text: str) -> str:
     return ''.join((KEY_OF.get(c, c) for c in text))

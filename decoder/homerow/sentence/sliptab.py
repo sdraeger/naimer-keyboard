@@ -2,8 +2,8 @@
 import math
 KINDS = ('sub-near', 'sub-far', 'del', 'del-double', 'dbl', 'stray-near', 'stray-far', 'swap')
 PART = 16
-SUBK = (tuple(('1%d' % a for a in range(10))), tuple(('0%d' % a for a in range(10))))
-DELK = (tuple(('2%d' % a for a in range(10))), tuple(('3%d' % a for a in range(10))))
+SUBK = (tuple(('1%d' % a for a in range(32))), tuple(('0%d' % a for a in range(32))))
+DELK = (tuple(('2%d' % a for a in range(32))), tuple(('3%d' % a for a in range(32))))
 
 def ctx_at(sym, i):
     return sym[max(0, i - 3):i][::-1] + ('s' if i < 3 else '')
@@ -39,12 +39,16 @@ class Tab:
         self.person = None
         self.symtab = bytes((48 + (t - KEY0) // 2 if KEY0 <= t < KNOWN else 111 for t in range(256)))
         self.sub, self.dl, self.swap = (T['sub'], T['del'], T['swap'])
+        self.nplaces = len(self.sub)
+        self.tnear = [frozenset(x) for x in T['near']] if T.get('near') is not None else None
+        self.isnear = (lambda a, b: abs(a - b) == 1) if self.tnear is None else lambda a, b: b in self.tnear[a]
+        self.marks = (7, 8, 9)
         self.subpl, self.delpl = (T['sub_place'], T['del_place'])
         self.del_double, self.dbl, self.near, self.farr = (T['del_double'], T['dbl'], T['stray_near'], T['stray_far'])
         self.nospace, self.xspace, self.spswap, self.second = (T['nospace'], T['xspace'], T['spswap'], T['second'])
         self.subrow = [sum(r) for r in self.sub]
-        self.subnear = [sum((x for b, x in enumerate(r) if abs(a - b) == 1)) for a, r in enumerate(self.sub)]
-        self.subfar = [sum((x for b, x in enumerate(r) if abs(a - b) > 1)) for a, r in enumerate(self.sub)]
+        self.subnear = [sum((x for b, x in enumerate(r) if self.isnear(a, b))) for a, r in enumerate(self.sub)]
+        self.subfar = [sum((x for b, x in enumerate(r) if b != a and (not self.isnear(a, b)))) for a, r in enumerate(self.sub)]
         self.spell = {}
         self.space_scale = None
 
@@ -73,9 +77,11 @@ class Tab:
     def _place(i, n):
         return 'only' if n == 1 else 'first' if i == 0 else 'last' if i == n - 1 else 'mid'
 
-    @staticmethod
-    def _gap_keys(p, q):
+    def _gap_keys(self, p, q):
         nb = {x for x in (p, q) if x is not None and x >= 0}
+        if self.tnear is not None:
+            near = {k for x in nb for k in self.tnear[x]} - nb
+            return (near, set(range(self.nplaces)) - near - nb)
         near = {k for x in nb for k in (x - 1, x + 1) if 0 <= k <= 9} - nb
         return (near, set(range(10)) - near - nb)
 
@@ -148,8 +154,8 @@ class Tab:
                 continue
             sh = (it[i] - K0) % 2
             pl = self.subpl[self._place(i, n)]
-            for a in range(10):
-                if a != b and (self.far or abs(a - b) == 1):
+            for a in range(self.nplaces):
+                if a != b and (self.far or self.isnear(a, b)):
                     add(it[:i] + bytes([K0 + 2 * a + sh]) + it[i + 1:], s * self.sub[a][b] * pl)
             if i + 1 < n and kid[i + 1] >= 0 and (kid[i + 1] != b):
                 add(it[:i] + bytes([it[i + 1], it[i]]) + it[i + 2:], s * self.swap[kid[i + 1]][b])
@@ -172,7 +178,7 @@ class Tab:
         for j in range(n + 1):
             left = kid[j - 1] if j else -2
             right = kid[j] if j < n else -2
-            for k in range(10):
+            for k in range(self.nplaces):
                 if left == k:
                     continue
                 if right == k:
@@ -185,7 +191,7 @@ class Tab:
                 for sh in (0, 1) if caps or j == 0 else (0,):
                     add(it[:j] + bytes([K0 + 2 * k + sh]) + it[j:], p)
         for m in range(min(4, n) if self.spell else 0):
-            if m and kid[n - m] not in (7, 8, 9):
+            if m and kid[n - m] not in self.marks:
                 break
             for code, r in self.spell.get(bytes((k if k >= 0 else 255 for k in kid[:n - m])), ()):
                 c = bytearray(code)
@@ -216,9 +222,9 @@ class Tab:
             sh = (it[i] - K0) % 2
             c = cx[i]
             pl = self.subpl[self._place(i, n)]
-            for a in range(10):
-                if a != b and (self.far or abs(a - b) == 1):
-                    kc = SUBK[abs(a - b) == 1][a]
+            for a in range(self.nplaces):
+                if a != b and (self.far or self.isnear(a, b)):
+                    kc = SUBK[self.isnear(a, b)][a]
                     v = memo.get(kc + c)
                     add(it[:i] + bytes([K0 + 2 * a + sh]) + it[i + 1:], s * self.sub[a][b] * pl * (v if v is not None else f(kc, c)))
             if i + 1 < n and kid[i + 1] >= 0 and (kid[i + 1] != b):
@@ -244,7 +250,7 @@ class Tab:
             right = kid[j] if j < n else -2
             c = cx[j]
             dp = self.delpl['first' if j == 0 else 'last' if j == n else 'mid']
-            for k in range(10):
+            for k in range(self.nplaces):
                 if left == k:
                     continue
                 if right == k:
@@ -259,7 +265,7 @@ class Tab:
                 for sh in (0, 1) if caps or j == 0 else (0,):
                     add(it[:j] + bytes([K0 + 2 * k + sh]) + it[j:], p)
         for m in range(min(4, n) if self.spell else 0):
-            if m and kid[n - m] not in (7, 8, 9):
+            if m and kid[n - m] not in self.marks:
                 break
             for code, r in self.spell.get(bytes((k if k >= 0 else 255 for k in kid[:n - m])), ()):
                 c = bytearray(code)
@@ -269,12 +275,13 @@ class Tab:
         out.pop(it, None)
         return out
 
-    def spelling(self, pairs, col):
+    def spelling(self, pairs, col, apos=None):
+        ap = self.KNOWN + 7 if apos is None else apos
         for m, q in pairs.items():
             if m and all((c in col for c in m)):
                 for w, r in q:
                     if r > 0 and w and all((c in col or c == "'" for c in w)):
-                        self.spell.setdefault(bytes((col[c] for c in m)), []).append((bytes((self.KEY0 + 2 * col[c] if c in col else self.KNOWN + 7 for c in w)), r))
+                        self.spell.setdefault(bytes((col[c] for c in m)), []).append((bytes((self.KEY0 + 2 * col[c] if c in col else ap for c in w)), r))
         self._version += ' spell%d' % len(self.spell)
 
     def readings(self, it, slip=None, maxslip=None, exact=False):
@@ -363,9 +370,9 @@ class Tab:
                 continue
             sh = (it[i] - K0) % 2
             pl = self._place(i, n)
-            for b in range(10):
+            for b in range(self.nplaces):
                 if b != a:
-                    ev.append((it[:i] + bytes([K0 + 2 * b + sh]) + it[i + 1:], self.sub[a][b] * self.subpl[pl], 'sub-near' if abs(a - b) == 1 else 'sub-far'))
+                    ev.append((it[:i] + bytes([K0 + 2 * b + sh]) + it[i + 1:], self.sub[a][b] * self.subpl[pl], 'sub-near' if self.isnear(a, b) else 'sub-far'))
             ev.append((it[:i + 1] + it[i:i + 1] + it[i + 1:], self.dbl, 'dbl'))
             dbl = i and kid[i - 1] == a or (i + 1 < n and kid[i + 1] == a)
             if n > 1 and (not dbl):

@@ -27,6 +27,8 @@ It is for English text, on a Mac with Apple silicon and macOS 14 or later.
 - If a word is wrong, press **both Shift keys** and let go at once: left one first for the next reading of the last word, right one first for the next reading of the whole line.
 - To type a letter exactly, press its own key (`e` for e).
 - Space, Return, Backspace, Caps Lock, digits and the other signs work as normal (Backspace with one exception, in [Typing](docs/TYPING.md)).
+- **26 keys:** tap the right Option key three times quickly to type with every letter on its own key, as on any keyboard. The keyboard then only corrects your typos. Three more taps bring the ten keys back.
+- `naimer-keyboard hand right | left | both`: type with one hand. Each key of that half also stands for its mirror key (j or f, u or r), and the keyboard picks which.
 
 ## Privacy
 

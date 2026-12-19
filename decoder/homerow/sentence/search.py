@@ -2,11 +2,13 @@
 import math
 import numpy as np
 from homerow import slips as SL
-from homerow.keymap import HOME_KEYS
+from homerow.keymap import HOME_KEYS, KEY_OF
 from homerow.sentence import rows as R
 INF = float('inf')
 K = 16
-KNOWN = 128
+_END = R.KEY0 + 2 * len(HOME_KEYS)
+KNOWN = 128 if _END <= 128 else 160 if _END <= 160 else _END
+assert KNOWN + max((ord(c) for c in KEY_OF)) - 32 < 256, "a certain character's code past 255"
 SLIP = dict(rate=0.065, stray=0.18, repeated=0.15, near=0.32, missed=0.18, swapped=0.09, nospace=0.03, xspace=0.02, spswap=0.03, second=0.1)
 CODE = {chr(o): R.CHAR0 + o - 32 for o in range(32, 127)}
 CODE.update({c: t for c, (t, _) in R.CHAR_TOKEN.items()})
@@ -18,6 +20,7 @@ for _k in HOME_KEYS:
         for _s in (0, 1):
             NEARS.setdefault(R.KEY0 + 2 * R.KEYIDX[_nb] + _s, []).append((R.KEY0 + 2 * R.KEYIDX[_k] + _s, math.log(_x / sum(_w))))
 SP = CODE[' ']
+LIVE = [k for k in range(len(HOME_KEYS)) if R.CANDS[HOME_KEYS[k], 0] or R.CANDS[HOME_KEYS[k], 1]]
 
 def code_of(s):
     try:
@@ -235,7 +238,7 @@ def readings(it, slip, maxslip=18, exact=False, pre=None, tau=None):
     caps = any((k and (t - R.KEY0) % 2 for t, k in zip(it, key)))
     c = lg('missed', n + 1)
     for i in range(n + 1):
-        for k in range(len(HOME_KEYS)):
+        for k in LIVE:
             for s in (0, 1) if caps or i == 0 else (0,):
                 out.append((it[:i] + bytes([R.KEY0 + 2 * k + s]) + it[i:], c))
     return out
@@ -288,10 +291,10 @@ def rare_readings(it, slip, pre=None, tau=None):
         if not R.KEY0 <= it[i] < KNOWN:
             continue
         sh = (it[i] - R.KEY0) % 2
-        for k in range(len(HOME_KEYS)):
+        for k in LIVE:
             t = R.KEY0 + 2 * k + sh
             if t != it[i]:
-                put(it[:i] + bytes([t]) + it[i + 1:], math.log(r * slip['near'] / n * 0.1 / 8))
+                put(it[:i] + bytes([t]) + it[i + 1:], math.log(r * slip['near'] / n * 0.1 / (len(LIVE) - 2)))
         if n > 1:
             put(it[:i] + it[i + 1:], math.log(r * slip['stray'] / n * 0.1))
     for code, _ in one:
@@ -429,7 +432,7 @@ class Line:
         if not _ctxd() or not 0 <= b < len(self.words):
             return (None, None)
         from homerow.sentence.slipctxtab import pre_of
-        return (pre_of(self.words, b, TAB.symtab), self.taus[b] if self.taus and b < len(self.taus) else None)
+        return (pre_of(self.words, b, TAB.symtab, TAB), self.taus[b] if self.taus and b < len(self.taus) else None)
 
     def bar(self, end):
         o, p = (self.o, self.pools.get(end) or [])

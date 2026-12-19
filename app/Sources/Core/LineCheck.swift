@@ -313,3 +313,226 @@ final class LineCheck {
         return (.other(f), timedOut)
     }
 }
+
+enum FieldKey: Equatable {
+    case types
+    case deletes
+    case pastes
+    case undoes
+    case selects
+    case moves
+    case ends
+    case keeps
+    case other
+
+    static let caretKeys: Set<UInt16> = [123, 124, 125, 126, 115, 119, 116, 121]
+
+    static func of(keyCode: UInt16, modifiers m: Modifiers, character: Character?) -> FieldKey {
+        let command = m.contains(.command), control = m.contains(.control), option = m.contains(.option)
+        let shift = m.contains(.shift)
+        if keyCode == Keys.returnKey || keyCode == Keys.keypadEnter { return command || control ? .other : .ends }
+        if caretKeys.contains(keyCode) { return control ? .other : shift ? .selects : .moves }
+        if keyCode == Keys.backspace || keyCode == Keys.forwardDelete { return command && control ? .other : .deletes }
+        if keyCode == Keys.escape { return .moves }
+        if command && !control {
+            switch keyCode {
+            case 0: return shift || option ? .other : .selects
+            case 8: return shift || option ? .other : .keeps
+            case 9: return .pastes
+            case 7: return shift || option ? .other : .deletes
+            case 6: return option ? .other : .undoes
+            default: return .other
+            }
+        }
+        if control && !command && !option {
+            switch keyCode {
+            case 0, 14, 11, 3, 45, 35: return .moves
+            case 4, 2, 40: return .deletes
+            case 16, 17, 31: return .pastes
+            default: return .other
+            }
+        }
+        if command || control || keyCode == 48 { return .other }
+        return character != nil ? .types : .other
+    }
+}
+
+final class FieldLine {
+    static let quiet: TimeInterval = 0.06
+    static let most = AboveText.limit
+
+    enum Selection: Equatable { case none, maybe, seen }
+
+    struct Step: Equatable {
+        var drop = false
+        var read = false
+        var finish = false
+        var box = false
+    }
+
+    private(set) var on = false
+    private(set) var readable = false
+    private var known: [Character]?
+    private var since: [Character] = []
+    private(set) var selection: Selection = .none
+    private(set) var moment = 0
+    private var boxHeld = false
+    private var ending = false
+    private var skipEnd = false
+    private var deleted = false
+    private var clicked = false
+
+    var before: [Character]? {
+        if let k = known { return k + since }
+        return since.isEmpty ? nil : since
+    }
+
+    var forRequest: (before: [Character], after: [Character])? {
+        guard on else { return nil }
+        return (Array((before ?? []).suffix(Self.most)), [])
+    }
+
+    static func applies(bar: Bool, termBox: Bool, terminal: Bool) -> Bool { !bar && !termBox && !terminal }
+
+    static func hears(byShifts: Bool, composing: Bool) -> Bool { !byShifts || composing }
+
+    func reset(on: Bool, readable: Bool, box: Bool = false) {
+        self.on = on
+        self.readable = on && readable
+        known = on ? [] : nil
+        since = []
+        selection = .none
+        moment += 1
+        boxHeld = on && box
+        ending = false
+        skipEnd = false
+        deleted = false
+        clicked = false
+    }
+
+    func landed(box: Bool) { if on { boxHeld = box } }
+
+    private func unknown(_ s: inout Step, composing: Bool) {
+        known = nil
+        since = []
+        skipEnd = composing
+        s.read = readable
+        if boxHeld {
+            s.box = true
+            boxHeld = false
+        }
+    }
+
+    private func typedOver(_ s: inout Step) {
+        s.drop = true
+        if selection == .maybe { known = nil }
+        since = []
+        selection = .none
+        if boxHeld {
+            s.box = true
+            boxHeld = false
+        }
+    }
+
+    func key(_ k: FieldKey, composing: Bool) -> Step {
+        guard on else { return Step() }
+        moment += 1
+        var s = Step()
+        switch k {
+        case .types:
+            if selection != .none { typedOver(&s) }
+        case .deletes:
+            if selection != .none {
+                typedOver(&s)
+            } else if !composing {
+                unknown(&s, composing: false)
+                deleted = true
+            }
+        case .pastes:
+            if selection != .none { typedOver(&s) }
+            unknown(&s, composing: composing)
+        case .undoes, .other:
+            if k == .undoes { selection = .none }
+            unknown(&s, composing: composing)
+        case .selects:
+            unknown(&s, composing: composing)
+            selection = .maybe
+        case .moves:
+            unknown(&s, composing: composing)
+            selection = .none
+        case .ends:
+            selection = .none
+            if composing {
+                ending = true
+            } else {
+                s.finish = true
+                known = []
+                since = []
+            }
+        case .keeps:
+            break
+        }
+        return s
+    }
+
+    func passed(_ c: Character?) -> Step {
+        guard on else { return Step() }
+        var s = Step()
+        if let c { since = Array((since + [c]).suffix(Self.most)) } else { unknown(&s, composing: false) }
+        return s
+    }
+
+    func lost() -> Step {
+        guard on else { return Step() }
+        moment += 1
+        var s = Step()
+        unknown(&s, composing: false)
+        return s
+    }
+
+    func click(selecting: Bool) -> Step {
+        guard on else { return Step() }
+        moment += 1
+        var s = Step()
+        unknown(&s, composing: false)
+        selection = selecting ? .maybe : .none
+        clicked = true
+        return s
+    }
+
+    func ended(_ screen: [Character]) -> Step {
+        guard on else { return Step() }
+        if ending {
+            ending = false
+            skipEnd = false
+            known = []
+            since = []
+            return Step()
+        }
+        if skipEnd {
+            skipEnd = false
+            return Step()
+        }
+        since = Array((since + screen).suffix(Self.most))
+        return known == nil && readable ? Step(read: true) : Step()
+    }
+
+    func found(at: Int, before b: [Character], after a: [Character], selected: Bool?, count: Int?) -> Step {
+        guard on, readable, at == moment else { return Step() }
+        var s = Step()
+        known = Array(b.suffix(Self.most))
+        since = []
+        if let selected { selection = selected ? .seen : .none }
+        if count == 0 && selected != true {
+            if deleted { s.drop = true } else if clicked { s.finish = true }
+        }
+        deleted = false
+        clicked = false
+        return s
+    }
+
+    func unread(at: Int) {
+        guard on, readable, at == moment else { return }
+        readable = false
+    }
+}
