@@ -37,7 +37,10 @@ label,#last{font-size:13px;color:#888}
   <div id="word"></div>
   <div id="result"></div>
   <div class="kb" id="kb"></div>
-  <label><input type="checkbox" id="hints" checked> Highlight the right key before I press it</label>
+  <div style="display:flex;flex-wrap:wrap;gap:16px">
+    <label><input type="checkbox" id="nomap"> Hide the key map</label>
+    <label id="hintsrow"><input type="checkbox" id="hints" checked> Highlight the right key before I press it</label>
+  </div>
   <div id="last">Last key: none</div>
 </div>
 <script>
@@ -84,10 +87,11 @@ const stages=[
    if(!weak.length)return pick(lettersIn(ALL),4);
    const ws=WORDS.filter(w=>w.length<=7&&[...w].some(c=>weak.includes(c)));
    return Math.random()<0.5||!ws.length?Array.from({length:4},()=>Math.random()<0.7?rand(weak):rand([...lettersIn(ALL)])).join(""):rand(ws)}},
+ {name:"Endless",cols:ALL,spaces:true,about:"A line of words that never runs out. Press Space between words.",gen:()=>Array.from({length:6},()=>rand(WORDS.filter(w=>w.length<=7))).join(" ")},
  {name:"One-minute test",cols:ALL,timed:true,about:"Type as many words as you can in 60 seconds. The clock starts at your first key.",gen:()=>rand(WORDS.filter(w=>w.length<=6))}];
 
 let st=store.get("stage",0);if(!stages[st])st=0;
-let w,pos,done,right,total,startAt,chars,timer,over;
+let w,pos,done,right,total,startAt,chars,timer,over,tries=0;
 
 function buildKeyboard(){
   const L=LAYOUTS[layout];col={};
@@ -111,10 +115,13 @@ function reset(){
   if(stages[st].name==="Weak letters"&&!weakLetters().length)$("about").textContent+=" No misses recorded yet, so this uses all letters for now.";
   next();
 }
-function next(){w=stages[st].gen();pos=0;paint()}
+function next(){w=stages[st].gen();pos=0;tries=0;paint()}
 function home(i){return LAYOUTS[layout].home[i]}
 function paint(badIdx){
   const s=stages[st];
+  const hide=$("nomap").checked;
+  $("kb").style.display=hide?"none":"";
+  $("hintsrow").style.display=hide?"none":"";
   document.querySelectorAll(".col").forEach((c,i)=>{c.classList.remove("hint","bad");c.classList.toggle("off",!s.cols.includes(i))});
   const want=w[pos]===" "?null:col[w[pos]];
   if(badIdx!==undefined){$("c"+badIdx).classList.add("bad");if(want!=null)$("c"+want).classList.add("hint")}
@@ -141,6 +148,8 @@ function record(c,ok){if(!/[a-z]/.test(c))return;const s=stats[c]||{hit:0,miss:0
 $("pad").addEventListener("focus",()=>$("status").textContent="Type with the home-row keys");
 $("pad").addEventListener("blur",()=>$("status").textContent="Click here, then type");
 $("hints").addEventListener("change",()=>{paint();$("pad").focus()});
+$("nomap").checked=store.get("nomap",false);
+$("nomap").addEventListener("change",()=>{store.set("nomap",$("nomap").checked);paint();$("pad").focus()});
 $("pad").addEventListener("keydown",e=>{
   $("last").textContent=`Last key: key=${JSON.stringify(e.key)} code=${e.code}`;
   if(e.metaKey||e.ctrlKey||e.altKey)return;
@@ -158,9 +167,12 @@ $("pad").addEventListener("keydown",e=>{
   if(target===" "){$("status").textContent="Press Space";total++;paint();return}
   if(s.timed&&!startAt){startAt=Date.now();timer=setInterval(()=>{if(Date.now()-startAt>=60000)finishTest();else paint()},250)}
   total++;
-  if(idx===col[target]){right++;pos++;chars++;record(target,true);$("status").textContent="Type with the home-row keys";
+  if(idx===col[target]){right++;pos++;chars++;tries=0;record(target,true);$("status").textContent="Type with the home-row keys";
     if(pos===w.length){done++;if(s.timed)chars++;next()}else paint()}
-  else{record(target,false);$("status").textContent=`"${target}" is on ${home(col[target])}, not ${home(idx)}`;paint(idx)}
+  else{record(target,false);tries++;
+    // with the map hidden, the answer shows only after two misses on the same letter
+    if($("nomap").checked&&tries<3){$("status").textContent=`Not ${home(idx)}. Try again.`;paint()}
+    else{$("status").textContent=`"${target}" is on ${home(col[target])}, not ${home(idx)}`;paint(idx)}}
 });
 buildKeyboard();buttons();reset();
 </script></body></html>
