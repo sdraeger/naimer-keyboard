@@ -154,7 +154,8 @@ class MLXWriter:
         return (q, k, v)
 
     def mlp(self, x, p, i=None):
-        if i is not None and self.fused_mlp[i]:
+        fused = self.fused_mlp[i] if i is not None else (p + 'mlp.gate_up_proj.weight' in self.W)
+        if fused:
             gu = self.lin(x, p + 'mlp.gate_up_proj')
             a = gu[..., :self.mlp_dim]
             u = gu[..., self.mlp_dim:]

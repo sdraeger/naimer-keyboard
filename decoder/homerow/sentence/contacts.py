@@ -72,9 +72,10 @@ def more(c, ids, stop=None):
             mx.async_eval(x, *pk[i - YIELD_LAYERS:i], *pv[i - YIELD_LAYERS:i])
         p = f'model.layers.{i}.'
         y = w.norm(x, p + 'input_layernorm')
-        q = w.lin(y, p + 'self_attn.q_proj', w.qb).reshape(n, w.nh, hd)
-        k = w.lin(y, p + 'self_attn.k_proj', w.qb).reshape(n, g, hd)
-        v = w.lin(y, p + 'self_attn.v_proj', w.qb).reshape(n, g, hd)
+        q, k, v = w.qkv_proj(i, y)
+        q = q.reshape(n, w.nh, hd)
+        k = k.reshape(n, g, hd)
+        v = v.reshape(n, g, hd)
         if w.qk_norm:
             q, k = (w.norm(q, p + 'self_attn.q_norm'), w.norm(k, p + 'self_attn.k_norm'))
         q, k, v = (q.transpose(1, 0, 2), k.transpose(1, 0, 2), v.transpose(1, 0, 2))

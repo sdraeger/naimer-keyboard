@@ -68,9 +68,10 @@ class Tails:
         for i in range(w.L):
             p = f'model.layers.{i}.'
             y = w.norm(x, p + 'input_layernorm')
-            q = w.lin(y, p + 'self_attn.q_proj', w.qb).reshape(B, T, w.nh, hd)
-            k = w.lin(y, p + 'self_attn.k_proj', w.qb).reshape(B, T, g, hd)
-            v = w.lin(y, p + 'self_attn.v_proj', w.qb).reshape(B, T, g, hd).transpose(0, 2, 1, 3)
+            q, k, v = w.qkv_proj(i, y)
+            q = q.reshape(B, T, w.nh, hd)
+            k = k.reshape(B, T, g, hd)
+            v = v.reshape(B, T, g, hd).transpose(0, 2, 1, 3)
             if w.qk_norm:
                 q, k = (w.norm(q, p + 'self_attn.q_norm'), w.norm(k, p + 'self_attn.k_norm'))
             q, k = (_rot(q.transpose(0, 2, 1, 3), cos, sin, hd), _rot(k.transpose(0, 2, 1, 3), cos, sin, hd))
