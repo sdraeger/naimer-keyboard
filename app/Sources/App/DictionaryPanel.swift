@@ -8,12 +8,31 @@ final class DictionaryPanel: NSObject, NSWindowDelegate {
     private var textView: NSTextView?
     private var onSaved: (() -> Void)?
 
+    static func loadWords() -> [String] {
+        guard let content = try? String(contentsOfFile: filePath, encoding: .utf8) else { return [] }
+        return content.split(separator: "\n").compactMap { raw in
+            let t = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            return (!t.isEmpty && !t.hasPrefix("#")) ? t : nil
+        }
+    }
+
     static func wordCount() -> Int {
-        guard let content = try? String(contentsOfFile: filePath, encoding: .utf8) else { return 0 }
-        return content.split(separator: "\n").filter {
-            let t = $0.trimmingCharacters(in: .whitespaces)
-            return !t.isEmpty && !t.hasPrefix("#")
-        }.count
+        loadWords().count
+    }
+
+    static func appendWord(_ word: String) -> Bool {
+        let trimmed = word.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return false }
+        let existing = loadWords()
+        if existing.contains(where: { $0.caseInsensitiveCompare(trimmed) == .orderedSame }) {
+            return false
+        }
+        try? FileManager.default.createDirectory(atPath: StatusMenu.supportDir, withIntermediateDirectories: true)
+        var current = (try? String(contentsOfFile: filePath, encoding: .utf8)) ?? "# Custom words, names, or technical terms (one per line)\n"
+        if !current.isEmpty && !current.hasSuffix("\n") { current.append("\n") }
+        current.append(trimmed + "\n")
+        try? current.write(toFile: filePath, atomically: true, encoding: .utf8)
+        return true
     }
 
     func show(onSaved: @escaping () -> Void) {

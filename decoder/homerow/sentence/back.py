@@ -51,15 +51,15 @@ class Tails:
         toks = np.zeros((B, T), np.int32)
         for b, s in enumerate(seqs):
             toks[b, :len(s)] = s
-        see_, pos = (mx.array(np.array(sees, np.int32)), mx.array((np.array(sees) + n0)[:, None] + np.arange(T)[None]))
+        see_ = mx.array(np.array(sees, np.int32))
+        rope_off = mx.array((np.array(sees) + n0).astype(np.int32))
         x = w.embed(mx.array(toks))
-        cos, sin = w.cos_sin(pos)
-        cos, sin = (cos.astype(w.dt)[:, None], sin.astype(w.dt)[:, None])
         away = (mx.arange(F0 + P)[None] >= see_[:, None])[:, None, None, None]
         causal = np.tril(np.ones((T, T), bool))
         hide = mx.array(~np.concatenate([np.broadcast_to(own[:, None], (B, T, C)), np.broadcast_to(causal, (B, T, T))], axis=2))[:, None, None]
         at = mx.array(np.array([r if r >= 0 else self.R for r in rws], np.int32))
         blank = mx.zeros((1, g, C, hd), dtype=w.dt)
+        neg_inf = mx.array(-1e4, dtype=w.dt)
         back = np.full(self.R, B, np.int32)
         for b, r in enumerate(rws):
             if r >= 0:
@@ -74,15 +74,15 @@ class Tails:
             v = v.reshape(B, T, g, hd).transpose(0, 2, 1, 3)
             if w.qk_norm:
                 q, k = (w.norm(q, p + 'self_attn.q_norm'), w.norm(k, p + 'self_attn.k_norm'))
-            q, k = (_rot(q.transpose(0, 2, 1, 3), cos, sin, hd), _rot(k.transpose(0, 2, 1, 3), cos, sin, hd))
+            q, k = (w.rope(q.transpose(0, 2, 1, 3), rope_off), w.rope(k.transpose(0, 2, 1, 3), rope_off))
             Q = (q * hd ** (-0.5)).reshape(B, g, h, T, hd)
             flat = Q.transpose(1, 0, 2, 3, 4).reshape(g, B * h * T, hd)
-            parts = [(flat @ a.swapaxes(-1, -2)).reshape(g, B, h, T, a.shape[1]).transpose(1, 0, 2, 3, 4).astype(mx.float32) for a in (f.k[i], self.lk[i]) if a.shape[1]]
+            parts = [(flat @ a.swapaxes(-1, -2)).reshape(g, B, h, T, a.shape[1]).transpose(1, 0, 2, 3, 4) for a in (f.k[i], self.lk[i]) if a.shape[1]]
             K = mx.concatenate([mx.concatenate([self.k[i], blank])[at], k], axis=2) if C else k
             V = mx.concatenate([mx.concatenate([self.v[i], blank])[at], v], axis=2) if C else v
-            so = (Q @ K[:, :, None].swapaxes(-1, -2)).astype(mx.float32)
-            s = mx.concatenate([mx.where(away, -1e+30, mx.concatenate(parts, axis=-1)), mx.where(hide, -1e+30, so)], axis=-1)
-            pr = mx.softmax(s, axis=-1).astype(w.dt)
+            so = Q @ K[:, :, None].swapaxes(-1, -2)
+            s = mx.concatenate([mx.where(away, neg_inf, mx.concatenate(parts, axis=-1)), mx.where(hide, neg_inf, so)], axis=-1)
+            pr = mx.softmax(s, axis=-1, precise=True)
             o = pr[..., F0 + P:] @ V[:, :, None]
             a = 0
             for sh in (f.v[i], self.lv[i]):
@@ -92,7 +92,7 @@ class Tails:
                     o = o + z.reshape(g, B, h, T, hd).transpose(1, 0, 2, 3, 4)
                     a += n
             x = x + w.lin(o.reshape(B, w.nh, T, hd).transpose(0, 2, 1, 3).reshape(B, T, w.nh * hd), p + 'self_attn.o_proj')
-            x = x + w.mlp(w.norm(x, p + 'post_attention_layernorm'), p)
+            x = x + w.mlp(w.norm(x, p + 'post_attention_layernorm'), p, i)
             if line:
                 n = len(line)
                 self.lk[i] = mx.concatenate([self.lk[i], k[0, :, :n]], axis=1)
@@ -114,8 +114,8 @@ class Tails:
             pad = mx.zeros((self.R + 1, T, w.d), dtype=x.dtype)
             pad[:, 0] = last
             hs = mx.concatenate([x, pad])[mx.array(np.array(src, np.int32)), mx.array(np.array(at_, np.int32))]
-            LP = log_softmax(w.head(w.norm(hs, 'model.norm')))
-            out = LP[mx.arange(len(nxt)), mx.array(np.array(nxt, np.int32))]
+            LP = w.block(None, 'head')(hs) if w.mode != 'plain' else log_softmax(w.head(w.norm(hs, 'model.norm')), out_dtype=w.lp_dtype)
+            out = LP[mx.arange(len(nxt)), mx.array(np.array(nxt, np.int32))].astype(mx.float32)
         ends = x[mx.arange(B), mx.array(np.array([len(s) - 1 for s in seqs], np.int32))]
         if line:
             self.lh, self.P, self.lok = (ends[:1], P + len(line), True)

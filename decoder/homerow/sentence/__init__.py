@@ -759,6 +759,25 @@ class Engine:
             return True
         return self._reply_idle()
 
+    def set_custom_words(self, words):
+        cleaned = [str(x).strip() for x in (words or ()) if str(x).strip() and not str(x).lstrip().startswith('#')]
+        if self.live.words is not None:
+            from homerow.sentence import words as WD
+            for ln in cleaned:
+                self.live.own |= WD.words_in(ln)
+        if self.live.expect is not None and cleaned:
+            blob = ' '.join(cleaned)
+            for _ in range(5):
+                self.live.expect.feed(blob)
+            self.live.expect.make()
+        if cleaned:
+            hint_ids = self.ids('Custom vocabulary: ' + ', '.join(cleaned[:100]) + '.\n')
+            if self.place is not None:
+                self.place.session = (hint_ids + self.place.session)[-self.cap:]
+                self.live.states.clear()
+                self.start()
+        return len(cleaned)
+
     def warm(self):
         from homerow.keymap import KEY_OF
         self._unlead()

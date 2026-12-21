@@ -905,6 +905,12 @@ def _respond(dec, req):
         if isinstance(files, list) and files:
             more['files'] = [x[:FILE_NAME_CHARS] for x in files[-FILES_MAX:] if isinstance(x, str)]
         return ({'id': rid, 'ok': bool(f(text, app if isinstance(app, str) else None, before, after, req.get('keep_box') is True, kind if isinstance(kind, str) else None, **more))}, None)
+    if op == 'custom_words':
+        f = getattr(getattr(dec, 'mod', None), 'custom_words', None)
+        words = req.get('words')
+        if f is None or not isinstance(words, list):
+            return ({'id': rid, 'error': 'BadCustomWords'}, None)
+        return ({'id': rid, 'ok': True, 'count': int(f(words))}, None)
     if op == 'learn':
         args = learn_args(req)
         if args is None:

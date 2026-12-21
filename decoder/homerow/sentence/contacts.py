@@ -59,12 +59,11 @@ class Table:
 def more(c, ids, stop=None):
     w, f = (c.w, c.fixed)
     F0, P, n = (f.P, c.plen[0], len(ids))
-    g, h, hd = (w.nkv, w.nh // w.nkv, w.hd)
+    g, hd = (w.nkv, w.hd)
+    scale = hd ** (-0.5)
     pk, pv = (list(c.pk), list(c.pv))
     x = w.embed(mx.array(ids))
-    cos, sin = w.cos_sin(mx.arange(F0 + P, F0 + P + n))
-    cos, sin = (cos.astype(w.dt)[None], sin.astype(w.dt)[None])
-    allow = mx.arange(P + n)[None] <= (P + mx.arange(n))[:, None]
+    mask = 'causal' if n > 1 else None
     for i in range(w.L):
         if stop is not None and i and (i % YIELD_LAYERS == 0):
             if stop():
@@ -73,23 +72,22 @@ def more(c, ids, stop=None):
         p = f'model.layers.{i}.'
         y = w.norm(x, p + 'input_layernorm')
         q, k, v = w.qkv_proj(i, y)
-        q = q.reshape(n, w.nh, hd)
-        k = k.reshape(n, g, hd)
-        v = v.reshape(n, g, hd)
+        q = q.reshape(1, n, w.nh, hd)
+        k = k.reshape(1, n, g, hd)
+        v = v.reshape(1, n, g, hd)
         if w.qk_norm:
             q, k = (w.norm(q, p + 'self_attn.q_norm'), w.norm(k, p + 'self_attn.k_norm'))
-        q, k, v = (q.transpose(1, 0, 2), k.transpose(1, 0, 2), v.transpose(1, 0, 2))
-        q, k = (_rot(q, cos, sin, hd), _rot(k, cos, sin, hd))
-        K, V = (mx.concatenate([pk[i][0, :, :P], k], axis=1), mx.concatenate([pv[i][0, :, :P], v], axis=1))
+        q, k, v = (q.transpose(0, 2, 1, 3), k.transpose(0, 2, 1, 3), v.transpose(0, 2, 1, 3))
+        q, k = (w.rope(q, F0 + P), w.rope(k, F0 + P))
+        K = mx.concatenate([pk[i][0, :, :P], k[0]], axis=1)
+        V = mx.concatenate([pv[i][0, :, :P], v[0]], axis=1)
         pk[i], pv[i] = (K[None], V[None])
-        qg = (q * hd ** (-0.5)).reshape(g, h, n, hd)
-        sf = (qg @ f.k[i].swapaxes(-1, -2)[:, None]).astype(mx.float32)
-        so = mx.where(allow, (qg @ K.swapaxes(-1, -2)[:, None]).astype(mx.float32), -1e+30)
-        pr = mx.softmax(mx.concatenate([sf, so], axis=-1), axis=-1).astype(w.dt)
-        o = pr[..., :F0] @ f.v[i][:, None] + pr[..., F0:] @ V[:, None]
-        x = x + w.lin(o.reshape(w.nh, n, hd).transpose(1, 0, 2).reshape(n, w.nh * hd), p + 'self_attn.o_proj')
-        x = x + w.mlp(w.norm(x, p + 'post_attention_layernorm'), p)
-    LP = log_softmax(w.head(w.norm(x[-1:], 'model.norm')))
+        Kc = mx.concatenate([f.k[i], K], axis=1)[None]
+        Vc = mx.concatenate([f.v[i], V], axis=1)[None]
+        o = mx.fast.scaled_dot_product_attention(q, Kc, Vc, scale=scale, mask=mask)
+        x = x + w.lin(o.transpose(0, 2, 1, 3).reshape(n, w.nh * hd), p + 'self_attn.o_proj')
+        x = x + w.mlp(w.norm(x, p + 'post_attention_layernorm'), p, i)
+    LP = log_softmax(w.head(w.norm(x[-1:], 'model.norm')), out_dtype=w.lp_dtype)
     mx.eval(LP, pk, pv)
     c.pk, c.pv, c.plen, c.pos = (pk, pv, [P + n], [F0 + P + n])
     return LP

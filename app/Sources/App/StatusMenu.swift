@@ -65,11 +65,13 @@ final class StatusMenu: NSObject, NSMenuDelegate {
         var toggleKeymap: () -> Void
         var openPracticeDrills: () -> Void
         var openCustomDictionary: () -> Void
+        var pinClipboardWord: (String) -> Void
         var selectTypingMode: (TypingMode) -> Void
         var selectModel: (String?) -> Void
         var runModelTask: (ModelTask) -> Void
         var selectLayout: (String) -> Void
         var selectToggleKey: (ToggleKey) -> Void
+        var setToggleBanner: (Bool) -> Void
         var setCandidateBar: (Bool) -> Void
         var setCodePassthrough: (Bool) -> Void
         var setLearning: (Bool) -> Void
@@ -250,6 +252,12 @@ final class StatusMenu: NSObject, NSMenuDelegate {
         let dictTitle = dictCount > 0 ? "Custom Dictionary (\(dictCount))…" : "Custom Dictionary…"
         menu.addItem(makeItem(dictTitle, action: #selector(onOpenDictionary)))
 
+        if let clip = Self.clipboardPinCandidate() {
+            let pinItem = makeItem("Pin “\(clip)” from Clipboard", action: #selector(onPinClipboardWord(_:)))
+            pinItem.representedObject = clip as NSString
+            menu.addItem(pinItem)
+        }
+
         menu.addItem(.separator())
 
         // 4. Typing Mode submenu (10-key, 26-key, one-handed)
@@ -401,6 +409,11 @@ final class StatusMenu: NSObject, NSMenuDelegate {
 
         sub.addItem(.separator())
 
+        let toggleBanner = d.object(forKey: "toggleBanner") == nil || d.bool(forKey: "toggleBanner")
+        let bannerItem = makeItem("Show On/Off Banner", action: #selector(onToggleBanner))
+        bannerItem.state = toggleBanner ? .on : .off
+        sub.addItem(bannerItem)
+
         let candidateBar = d.object(forKey: "candidateBar") == nil || d.bool(forKey: "candidateBar")
         let candItem = makeItem("Show Floating Candidate Bar", action: #selector(onToggleCandidateBar))
         candItem.state = candidateBar ? .on : .off
@@ -508,6 +521,15 @@ final class StatusMenu: NSObject, NSMenuDelegate {
     @objc private func onToggleKeymap() { actions.toggleKeymap() }
     @objc private func onOpenDrills() { actions.openPracticeDrills() }
     @objc private func onOpenDictionary() { actions.openCustomDictionary() }
+    @objc private func onPinClipboardWord(_ sender: NSMenuItem) {
+        guard let word = sender.representedObject as? String else { return }
+        actions.pinClipboardWord(word)
+    }
+    @objc private func onToggleBanner() {
+        let d = UserDefaults.standard
+        let cur = d.object(forKey: "toggleBanner") == nil || d.bool(forKey: "toggleBanner")
+        actions.setToggleBanner(!cur)
+    }
     @objc private func onSelectMode(_ sender: NSMenuItem) {
         guard let raw = sender.representedObject as? String, let mode = TypingMode(rawValue: raw) else { return }
         actions.selectTypingMode(mode)
@@ -572,6 +594,18 @@ final class StatusMenu: NSObject, NSMenuDelegate {
     @objc private func onQuit() { actions.quit() }
 
     // MARK: - Helpers
+
+    static func clipboardPinCandidate() -> String? {
+        guard let raw = NSPasteboard.general.string(forType: .string) else { return nil }
+        let word = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard word.count >= 2, word.count <= 32,
+              !word.contains(where: { $0.isWhitespace || $0.isNewline }),
+              word.allSatisfy({ $0.isASCII }),
+              word.contains(where: { $0.isLetter }) else { return nil }
+        let existing = DictionaryPanel.loadWords()
+        if existing.contains(where: { $0.caseInsensitiveCompare(word) == .orderedSame }) { return nil }
+        return word
+    }
 
     static func pausedAppEntries() -> [(id: String, name: String)] {
         let d = UserDefaults.standard

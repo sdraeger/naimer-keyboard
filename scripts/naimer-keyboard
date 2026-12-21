@@ -50,7 +50,9 @@ case "${1:-status}" in
             [[ $perm == trusted ]] && perm=allowed
             [[ $perm == "not trusted" ]] && perm="not allowed: turn on Naimer Keyboard in System Settings > Privacy & Security > Accessibility (the page may be called Device Control and Data Access)"
         fi
-        say "Version: $(basename "$(readlink "$SUPPORT/rt/current" 2>/dev/null || echo none)")"
+        ver=$(cat "$SUPPORT/rt/current/VERSION" 2>/dev/null | tr -d '[:space:]')
+        [[ -n $ver ]] || ver=$(basename "$(readlink "$SUPPORT/rt/current" 2>/dev/null || echo none)")
+        say "Version: $ver"
         say "Accessibility: $perm"
         say "Layout: $(cat "$SUPPORT/layout" 2>/dev/null || echo qwerty)"
         hand=$(defaults read "$BUNDLE_ID" hand 2>/dev/null || echo both)

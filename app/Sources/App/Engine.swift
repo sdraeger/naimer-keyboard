@@ -51,6 +51,10 @@ final class Engine {
         codeTokenChars = ""
     }
 
+    func reloadCustomWords(_ words: [String]) -> Bool {
+        decoder.reloadCustomWords(words)
+    }
+
     func pickCandidateFromUI(_ index: Int) {
         guard let tap, !isPausedApp, authReason() == nil, frontGate.changeAllowed(frontNow()),
               let outcome = typist.pickCandidate(index) else { return }

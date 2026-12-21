@@ -895,28 +895,37 @@ class Live(SD.Search):
                 return (tot - sg) * k + sg
 
             def add(names, m_, g_):
-                for nm, e, h in zip(names, m_, g_):
-                    if e > 0:
-                        mass[nm] = mass.get(nm, 0.0) + e
-                        going[nm] = going.get(nm, 0.0) + h
+                nz = np.flatnonzero(m_ > 0)
+                for j in nz.tolist():
+                    nm = names[j]
+                    mass[nm] = mass.get(nm, 0.0) + float(m_[j])
+                    going[nm] = going.get(nm, 0.0) + float(g_[j])
             with np.errstate(divide='ignore', invalid='ignore', over='ignore'):
                 if s0 is not None:
                     P, T, G_ = (len(s0['base']), s0['T'], len(s0['names']))
                     p = np.exp(v[:P * T].reshape(P, T))
                     at = P * T
-                    ix = (np.arange(P)[:, None] * G_ + s0['gid'][None, :]).ravel()
-                    tot = np.bincount(ix, weights=p.ravel(), minlength=P * G_).reshape(P, G_)
-                    sg = np.bincount(ix, weights=(p * ~s0['exact']).ravel(), minlength=P * G_).reshape(P, G_)
-                    tot = paid(s0['names'], tot, sg)
-                    m_ = np.exp(s0['base'])[:, None] * np.power(tot, lam) * np.exp(s0['x'])[None, :]
-                    add(s0['names'], m_.sum(0), np.where(tot > 0, m_ * sg / tot, 0.0).sum(0))
+                    if lam == 1.0 and not cost:
+                        pw = np.exp(s0['base']) @ p
+                        ex = np.exp(s0['x'])
+                        add(s0['names'], np.bincount(s0['gid'], weights=pw, minlength=G_) * ex,
+                            np.bincount(s0['gid'], weights=pw * ~s0['exact'], minlength=G_) * ex)
+                    else:
+                        ix = (np.arange(P)[:, None] * G_ + s0['gid'][None, :]).ravel()
+                        tot = np.bincount(ix, weights=p.ravel(), minlength=P * G_).reshape(P, G_)
+                        sg = np.bincount(ix, weights=(p * ~s0['exact']).ravel(), minlength=P * G_).reshape(P, G_)
+                        tot = paid(s0['names'], tot, sg)
+                        m_ = np.exp(s0['base'])[:, None] * (tot if lam == 1.0 else np.power(tot, lam)) * np.exp(s0['x'])[None, :]
+                        add(s0['names'], m_.sum(0), np.where(tot > 0, m_ * sg / tot, 0.0).sum(0))
                 if ins is not None:
                     p, G_ = (np.exp(v[at:]), len(ins['names']))
                     tot = np.bincount(ins['gid'], weights=p, minlength=G_)
                     sg = np.bincount(ins['gid'], weights=p * ~ins['exact'], minlength=G_)
                     tot = paid(ins['names'], tot, sg)
-                    m_ = np.exp(ins['w']) * np.power(tot, lam)
-                    add(ins['names'], m_, np.where(tot > 0, m_ * sg / tot, 0.0))
+                    ew = np.exp(ins['w'])
+                    m_ = ew * (tot if lam == 1.0 else np.power(tot, lam))
+                    g_ = ew * sg if (lam == 1.0 and not cost) else np.where(tot > 0, m_ * sg / tot, 0.0)
+                    add(ins['names'], m_, g_)
         top = max(mass, key=mass.get) if mass else None
         self._going, self._mass_seen = (going.get(top, 0.0), mass)
         self._seen = (mass, going)

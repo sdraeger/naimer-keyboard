@@ -30,7 +30,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             "maxRewriteChars": 400, "rewriteWords": 50, "slips": true,
             "chatNames": true, "wordDeleteByField": true, "autoUnloadIdle": true,
             "autoUnloadSeconds": Self.defaultIdleUnloadSeconds,
-            "candidateBar": true, "codePassthrough": true,
+            "candidateBar": true, "codePassthrough": true, "toggleBanner": true,
         ])
         trackFrontmostApp()
         port = Control.serve { [weak self] cmd in self?.command(cmd) ?? "off" }
@@ -90,11 +90,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             toggleKeymap: { [weak self] in self?.keymapPanel.toggle() },
             openPracticeDrills: { Self.openPracticeDrills() },
             openCustomDictionary: { [weak self] in self?.openCustomDictionary() },
+            pinClipboardWord: { [weak self] word in self?.pinClipboardWord(word) },
             selectTypingMode: { [weak self] mode in self?.selectTypingMode(mode) },
             selectModel: { [weak self] model in self?.selectModel(model) },
             runModelTask: { [weak self] task in self?.runModelTask(task) },
             selectLayout: { [weak self] layout in self?.selectLayout(layout) },
             selectToggleKey: { [weak self] key in self?.selectToggleKey(key) },
+            setToggleBanner: { [weak self] on in self?.setToggleBanner(on) },
             setCandidateBar: { [weak self] on in self?.setCandidateBar(on) },
             setCodePassthrough: { [weak self] on in self?.setCodePassthrough(on) },
             setLearning: { [weak self] on in self?.setLearning(on) },
@@ -207,6 +209,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             isOn = true
             isLoading = !e.modelUp
             refreshMenuIcon()
+            showToggleBanner(on: true)
             trustWatch = Timer.scheduledTimer(withTimeInterval: Self.trustEvery, repeats: true) { [weak self] _ in
                 guard let self, self.isOn, !Permission.trusted else { return }
                 self.trustLost()
@@ -223,6 +226,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             isOn = false
             isLoading = false
             refreshMenuIcon()
+            showToggleBanner(on: false)
             scheduleIdleUnloadIfNeeded()
             Log.event("off")
         }
@@ -273,8 +277,39 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private func openCustomDictionary() {
         dictionaryPanel.show { [weak self] in
             guard let self else { return }
-            self.restartDecoder()
-            Banner.show("Custom dictionary saved", "Reloading decoder with pinned words", seconds: 2.0)
+            let words = DictionaryPanel.loadWords()
+            if self.engine?.reloadCustomWords(words) == true {
+                Banner.show("Custom dictionary updated", "\(words.count) pinned words active immediately", seconds: 1.8)
+            } else {
+                self.restartDecoder()
+                Banner.show("Custom dictionary saved", "Reloading decoder with pinned words", seconds: 2.0)
+            }
+        }
+    }
+
+    private func pinClipboardWord(_ word: String) {
+        guard DictionaryPanel.appendWord(word) else { return }
+        let words = DictionaryPanel.loadWords()
+        if engine?.reloadCustomWords(words) == true {
+            Banner.show("Pinned “\(word)”", "Active immediately in decoder", seconds: 1.5)
+        } else {
+            restartDecoder()
+            Banner.show("Pinned “\(word)”", "Saved to custom dictionary", seconds: 1.6)
+        }
+    }
+
+    private func setToggleBanner(_ on: Bool) {
+        UserDefaults.standard.set(on, forKey: "toggleBanner")
+        UserDefaults.standard.synchronize()
+    }
+
+    private func showToggleBanner(on: Bool) {
+        let d = UserDefaults.standard
+        guard d.object(forKey: "toggleBanner") == nil || d.bool(forKey: "toggleBanner") else { return }
+        if on {
+            Banner.show("Naimer On", StatusMenu.TypingMode.current.shortLabel, seconds: 0.85)
+        } else {
+            Banner.show("Naimer Off", "", seconds: 0.7)
         }
     }
 

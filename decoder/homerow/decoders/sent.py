@@ -1201,6 +1201,11 @@ def woken():
     if R is not None and hasattr(R, 'woken'):
         R.woken()
 
+def custom_words(words):
+    if _engine is None or not hasattr(_engine, 'set_custom_words'):
+        return 0
+    return int(_engine.set_custom_words(words))
+
 def learn(text, corrected=None, ended=True):
     if corrected and _engine is not None:
         _engine.corrected(text, corrected)

@@ -1057,6 +1057,12 @@ final class ServerDecoder: DecoderClient {
         return out
     }
 
+    func reloadCustomWords(_ words: [String]) -> Bool {
+        guard isReady else { return false }
+        let r = send(["op": "custom_words", "words": words], wait: 0.5, late: nil, timed: false)
+        return (r?["ok"] as? Bool) == true
+    }
+
     func firstReading(_ request: DecodeRequest, start: Int, end: Int, done: @escaping (String?) -> Void) {
         var b = body("alternatives", request)
         b["start"] = start

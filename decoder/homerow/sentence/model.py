@@ -363,11 +363,11 @@ def _attn_g1_f0_p(qs, fk, fv, pk, pv, ko, vo, bad):
     F0 = fk.shape[1]
     P = pk.shape[2]
     qflat = qs.transpose(1, 0, 2, 3).reshape(g, N * h, hd)
-    sf = (qflat @ fk.swapaxes(-1, -2)).reshape(g, N, h, F0).transpose(1, 0, 2, 3).astype(mx.float32)
+    sf = (qflat @ fk.swapaxes(-1, -2)).reshape(g, N, h, F0).transpose(1, 0, 2, 3)
     sp = (qflat[None] @ pk.swapaxes(-1, -2)).reshape(g, N, h, P).transpose(1, 0, 2, 3)
     sc = qs @ ko.swapaxes(-1, -2)
-    s_rest = mx.where(bad, -1e+30, mx.concatenate([sp, sc], axis=-1).astype(mx.float32))
-    pr = mx.softmax(mx.concatenate([sf, s_rest], axis=-1), axis=-1).astype(qs.dtype)
+    s_rest = mx.where(bad, mx.array(-1e4, dtype=qs.dtype), mx.concatenate([sp, sc], axis=-1))
+    pr = mx.softmax(mx.concatenate([sf, s_rest], axis=-1), axis=-1, precise=True)
     o = pr[..., F0 + P:] @ vo
     op = pr[..., F0:F0 + P].transpose(1, 0, 2, 3).reshape(1, g, N * h, P) @ pv
     of = pr[..., :F0].transpose(1, 0, 2, 3).reshape(g, N * h, F0) @ fv
@@ -378,9 +378,9 @@ def _attn_g1_f0(qs, fk, fv, ko, vo, bad):
     N, g, h, hd = qs.shape
     F0 = fk.shape[1]
     qflat = qs.transpose(1, 0, 2, 3).reshape(g, N * h, hd)
-    sf = (qflat @ fk.swapaxes(-1, -2)).reshape(g, N, h, F0).transpose(1, 0, 2, 3).astype(mx.float32)
-    s_rest = mx.where(bad, -1e+30, (qs @ ko.swapaxes(-1, -2)).astype(mx.float32))
-    pr = mx.softmax(mx.concatenate([sf, s_rest], axis=-1), axis=-1).astype(qs.dtype)
+    sf = (qflat @ fk.swapaxes(-1, -2)).reshape(g, N, h, F0).transpose(1, 0, 2, 3)
+    s_rest = mx.where(bad, mx.array(-1e4, dtype=qs.dtype), qs @ ko.swapaxes(-1, -2))
+    pr = mx.softmax(mx.concatenate([sf, s_rest], axis=-1), axis=-1, precise=True)
     o = pr[..., F0:] @ vo
     of = pr[..., :F0].transpose(1, 0, 2, 3).reshape(g, N * h, F0) @ fv
     return (o + of.reshape(g, N, h, hd).transpose(1, 0, 2, 3)).reshape(N, g * h * hd)
@@ -627,36 +627,52 @@ def topk_rows(z, k):
 
 def look(o, LP, flats, xs=False):
     n = [len(f[0]) for f in flats]
-    M, G = (max(n), len(flats))
-    if M == 0:
+    if not n or max(n) == 0:
         return [([], [], np.zeros(0, np.float32)) if xs else ([], []) for _ in flats]
-    up = np.full((5, G, M), -INF, np.float32)
-    up[:2] = 0
-    for g, f in enumerate(flats):
-        up[0, g, :n[g]], up[1, g, :n[g]] = (f[0], f[1])
-        up[2, g, :n[g]], up[3, g, :n[g]], up[4, g, :n[g]] = (f[2], f[3], f[4])
-    up = mx.array(up)
-    idx, big = (up[:2].astype(mx.int32), up[2:])
-    x = LP[idx[0], idx[1]].astype(mx.float32)
-    z = big + o.lam * x
-    kf, ku = (min(2 * o.beam, M), min(int(1.5 * o.inner) * (o.beam if o.apart else 1), M))
-    fv, fi = topk_rows(z[0], kf)
-    uv, ui = topk_rows(z[1], ku)
-    fl = mx.concatenate([fv, mx.take_along_axis(x, fi, axis=1), uv, mx.take_along_axis(z[2], ui, axis=1), mx.take_along_axis(x, ui, axis=1)], axis=1)
-    nf = fl.shape[1]
-    d = mx.concatenate([fl, mx.concatenate([fi, ui], axis=1).astype(mx.float32)] + ([x] if xs else []), axis=1)
-    mx.eval(d)
-    d = np.array(d)
-    ni = nf + fi.shape[1] + ui.shape[1]
-    fl, il, xa = (d[:, :nf], d[:, nf:ni].astype(np.int64), d[:, ni:])
+    # Gather only requested (row, token) scores on GPU, then run tiny top-k selection on CPU in L1 cache.
+    if len(flats) == 1:
+        r_idx = mx.array(flats[0][0].astype(np.int32))
+        t_idx = mx.array(flats[0][1].astype(np.int32))
+    else:
+        r_idx = mx.array(np.concatenate([f[0] for f in flats]).astype(np.int32))
+        t_idx = mx.array(np.concatenate([f[1] for f in flats]).astype(np.int32))
+    x_all = LP[r_idx, t_idx].astype(mx.float32)
+    mx.eval(x_all)
+    x_np = np.array(x_all, dtype=np.float32)
+    lam = o.lam
     out = []
-    for g, f in enumerate(flats):
-        a, b, q = (fl[g], il[g], 2 * kf)
-        e = b[:int((a[:kf] > -1e+20).sum())]
-        fin = list(zip(*(x[:len(e)].tolist() for x in (a, f[5][e], f[1][e], a[kf:], f[6][e]))))
-        e = b[kf:kf + int((a[q:q + ku] > -1e+20).sum())]
-        unf = list(zip(*(x[:len(e)].tolist() for x in (a[q:], a[q + ku:], f[5][e], f[1][e], a[q + 2 * ku:], f[6][e]))))
-        out.append((fin, unf, xa[g, :n[g]]) if xs else (fin, unf))
+    off = 0
+    for f, m in zip(flats, n):
+        x = x_np[off:off + m]
+        off += m
+        if m == 0:
+            out.append(([], [], x) if xs else ([], []))
+            continue
+        lx = lam * x
+        z0 = f[2] + lx
+        z1 = f[3] + lx
+        z2 = f[4] + lx
+        kf = min(2 * o.beam, m)
+        ku = min(int(1.5 * o.inner) * (o.beam if o.apart else 1), m)
+        if kf < m:
+            fi = np.argpartition(-z0, kf - 1)[:kf]
+            fi = fi[np.argsort(-z0[fi])]
+        else:
+            fi = np.argsort(-z0)
+        fv = z0[fi]
+        vf = int((fv > -1e20).sum())
+        fi = fi[:vf]
+        fin = list(zip(fv[:vf].tolist(), f[5][fi].tolist(), f[1][fi].tolist(), x[fi].tolist(), f[6][fi].tolist()))
+        if ku < m:
+            ui = np.argpartition(-z1, ku - 1)[:ku]
+            ui = ui[np.argsort(-z1[ui])]
+        else:
+            ui = np.argsort(-z1)
+        uv = z1[ui]
+        vu = int((uv > -1e20).sum())
+        ui = ui[:vu]
+        unf = list(zip(uv[:vu].tolist(), z2[ui].tolist(), f[5][ui].tolist(), f[1][ui].tolist(), x[ui].tolist(), f[6][ui].tolist()))
+        out.append((fin, unf, x) if xs else (fin, unf))
     return out
 
 
