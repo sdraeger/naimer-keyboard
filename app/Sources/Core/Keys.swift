@@ -46,7 +46,22 @@ enum Keys {
     static let home: [UInt16: Character] = [0: "a", 1: "s", 2: "e", 3: "t", 5: "g", 4: "y", 38: "n", 40: "i", 37: "o", 41: "h"]
     static let homeKeys: Set<Character> = Set("asetgynioh")
 
-    static let layoutName: String = (UserDefaults.standard.string(forKey: "layout") ?? "qwerty").lowercased() == "norman" ? "norman" : "qwerty"
+    static let supportedLayouts = ["qwerty", "norman", "colemak", "dvorak", "qwertz"]
+
+    static func layoutDisplayName(_ id: String) -> String {
+        switch id.lowercased() {
+        case "norman": return "Norman"
+        case "colemak": return "Colemak"
+        case "dvorak": return "Dvorak"
+        case "qwertz": return "QWERTZ"
+        default: return "QWERTY"
+        }
+    }
+
+    static let layoutName: String = {
+        let raw = (UserDefaults.standard.string(forKey: "layout") ?? "qwerty").lowercased()
+        return supportedLayouts.contains(raw) ? raw : "qwerty"
+    }()
     static let normanColumns: [Character: String] = [
         "a": "qaz", "s": "wsx", "e": "dec", "t": "ftv", "g": "kgb",
         "y": "jyp", "n": "unm", "i": "ri,", "o": "lo.", "h": ";h/'",
@@ -55,7 +70,23 @@ enum Keys {
         "a": "qaz", "s": "wsx", "e": "edc", "t": "rfv", "g": "tgb",
         "y": "yhn", "n": "ujm", "i": "ik,", "o": "ol.", "h": "p;/'",
     ]
-    static let columns: [Character: String] = layoutName == "norman" ? normanColumns : qwertyColumns
+    static let colemakColumns: [Character: String] = [
+        "a": "qaz", "s": "wrx", "e": "fsc", "t": "ptv", "g": "gdb",
+        "y": "jhk", "n": "lnm", "i": "ue,", "o": "yi.", "h": ";o/'",
+    ]
+    static let dvorakColumns: [Character: String] = [
+        "a": "'a;", "s": ",oq", "e": ".ej", "t": "puk", "g": "yix",
+        "y": "fdb", "n": "ghm", "i": "ctw", "o": "rnv", "h": "lsz/",
+    ]
+    static let qwertzColumns: [Character: String] = [
+        "a": "qay", "s": "wsx", "e": "edc", "t": "rfv", "g": "tgb",
+        "y": "zhn", "n": "ujm", "i": "ik,", "o": "ol.", "h": "p;/'",
+    ]
+    static let columnsByLayout: [String: [Character: String]] = [
+        "qwerty": qwertyColumns, "norman": normanColumns, "colemak": colemakColumns,
+        "dvorak": dvorakColumns, "qwertz": qwertzColumns,
+    ]
+    static let columns: [Character: String] = columnsByLayout[layoutName] ?? qwertyColumns
     static let shifted: [Character: Character] = [":": ";", "?": "/", "\"": "'", "<": ",", ">": "."]
 
     static let keyOf: [Character: Character] = {
@@ -86,9 +117,18 @@ enum Keys {
         return up.count == 1 ? Character(up) : c
     }
 
-    static let homeChar: [Character: Character] = layoutName == "norman"
-        ? Dictionary(uniqueKeysWithValues: "asetgynioh".map { ($0, $0) })
-        : ["a": "a", "s": "s", "e": "d", "t": "f", "g": "g", "y": "h", "n": "j", "i": "k", "o": "l", "h": ";"]
+    static let homeChar: [Character: Character] = {
+        switch layoutName {
+        case "norman":
+            return Dictionary(uniqueKeysWithValues: "asetgynioh".map { ($0, $0) })
+        case "colemak":
+            return ["a": "a", "s": "r", "e": "s", "t": "t", "g": "d", "y": "h", "n": "n", "i": "e", "o": "i", "h": "o"]
+        case "dvorak":
+            return ["a": "a", "s": "o", "e": "e", "t": "u", "g": "i", "y": "d", "n": "h", "i": "t", "o": "n", "h": "s"]
+        default:
+            return ["a": "a", "s": "s", "e": "d", "t": "f", "g": "g", "y": "h", "n": "j", "i": "k", "o": "l", "h": ";"]
+        }
+    }()
 
     static func own(_ c: Character) -> Character { homeChar[c] ?? c }
 
@@ -141,7 +181,51 @@ enum Keys {
         33: ("[", "{"), 30: ("]", "}"), 42: ("\\", "|"), 50: ("`", "~"),
     ]
 
-    static let table: [UInt16: (Character, Character)] = layoutName == "norman" ? norman : qwerty
+    static let colemak: [UInt16: (Character, Character)] = [
+        12: ("q", "Q"), 13: ("w", "W"), 14: ("f", "F"), 15: ("p", "P"), 17: ("g", "G"), 16: ("j", "J"),
+        32: ("l", "L"), 34: ("u", "U"), 31: ("y", "Y"), 35: (";", ":"),
+        0: ("a", "A"), 1: ("r", "R"), 2: ("s", "S"), 3: ("t", "T"), 5: ("d", "D"), 4: ("h", "H"),
+        38: ("n", "N"), 40: ("e", "E"), 37: ("i", "I"), 41: ("o", "O"), 39: ("'", "\""),
+        6: ("z", "Z"), 7: ("x", "X"), 8: ("c", "C"), 9: ("v", "V"), 11: ("b", "B"), 45: ("k", "K"),
+        46: ("m", "M"), 43: (",", "<"), 47: (".", ">"), 44: ("/", "?"),
+        18: ("1", "!"), 19: ("2", "@"), 20: ("3", "#"), 21: ("4", "$"), 23: ("5", "%"), 22: ("6", "^"),
+        26: ("7", "&"), 28: ("8", "*"), 25: ("9", "("), 29: ("0", ")"), 27: ("-", "_"), 24: ("=", "+"),
+        33: ("[", "{"), 30: ("]", "}"), 42: ("\\", "|"), 50: ("`", "~"),
+    ]
+
+    static let dvorak: [UInt16: (Character, Character)] = [
+        12: ("'", "\""), 13: (",", "<"), 14: (".", ">"), 15: ("p", "P"), 17: ("y", "Y"), 16: ("f", "F"),
+        32: ("g", "G"), 34: ("c", "C"), 31: ("r", "R"), 35: ("l", "L"),
+        0: ("a", "A"), 1: ("o", "O"), 2: ("e", "E"), 3: ("u", "U"), 5: ("i", "I"), 4: ("d", "D"),
+        38: ("h", "H"), 40: ("t", "T"), 37: ("n", "N"), 41: ("s", "S"), 39: ("-", "_"),
+        6: (";", ":"), 7: ("q", "Q"), 8: ("j", "J"), 9: ("k", "K"), 11: ("x", "X"), 45: ("b", "B"),
+        46: ("m", "M"), 43: ("w", "W"), 47: ("v", "V"), 44: ("z", "Z"),
+        18: ("1", "!"), 19: ("2", "@"), 20: ("3", "#"), 21: ("4", "$"), 23: ("5", "%"), 22: ("6", "^"),
+        26: ("7", "&"), 28: ("8", "*"), 25: ("9", "("), 29: ("0", ")"), 27: ("[", "{"), 24: ("]", "}"),
+        33: ("/", "?"), 30: ("=", "+"), 42: ("\\", "|"), 50: ("`", "~"),
+    ]
+
+    static let qwertz: [UInt16: (Character, Character)] = [
+        12: ("q", "Q"), 13: ("w", "W"), 14: ("e", "E"), 15: ("r", "R"), 17: ("t", "T"), 16: ("z", "Z"),
+        32: ("u", "U"), 34: ("i", "I"), 31: ("o", "O"), 35: ("p", "P"),
+        0: ("a", "A"), 1: ("s", "S"), 2: ("d", "D"), 3: ("f", "F"), 5: ("g", "G"), 4: ("h", "H"),
+        38: ("j", "J"), 40: ("k", "K"), 37: ("l", "L"), 41: (";", ":"), 39: ("'", "\""),
+        6: ("y", "Y"), 7: ("x", "X"), 8: ("c", "C"), 9: ("v", "V"), 11: ("b", "B"), 45: ("n", "N"),
+        46: ("m", "M"), 43: (",", "<"), 47: (".", ">"), 44: ("/", "?"),
+        18: ("1", "!"), 19: ("2", "@"), 20: ("3", "#"), 21: ("4", "$"), 23: ("5", "%"), 22: ("6", "^"),
+        26: ("7", "&"), 28: ("8", "*"), 25: ("9", "("), 29: ("0", ")"), 27: ("-", "_"), 24: ("=", "+"),
+        33: ("[", "{"), 30: ("]", "}"), 42: ("\\", "|"), 50: ("`", "~"),
+    ]
+
+    static let table: [UInt16: (Character, Character)] = {
+        switch layoutName {
+        case "norman": return norman
+        case "colemak": return colemak
+        case "dvorak": return dvorak
+        case "qwertz": return qwertz
+        default: return qwerty
+        }
+    }()
 
     static let typeable: Set<Character> = Set(table.values.flatMap { [$0.0, $0.1] })
 }
@@ -179,6 +263,9 @@ struct KeyMap: Equatable {
     static let grids: [String: [String]] = [
         "qwerty": ["qwertyuiop", "asdfghjkl;", "zxcvbnm,./"],
         "norman": ["qwdfkjurl;", "asetgynioh", "zxcvbpm,./"],
+        "colemak": ["qwfpgjluy;", "arstdhneio", "zxcvbkm,./"],
+        "dvorak": ["',.pyfgcrl", "aoeuidhtns", ";qjkxbmwvz"],
+        "qwertz": ["qwertzuiop", "asdfghjkl;", "yxcvbnm,./"],
     ]
     static let codes: [[UInt16]] = [
         [12, 13, 14, 15, 17, 16, 32, 34, 31, 35],
@@ -189,6 +276,7 @@ struct KeyMap: Equatable {
     static func grid(_ layout: String, hand: Hand?) -> KeyMap {
         let rows = (grids[layout] ?? grids["norman"]!).map(Array.init)
         let names = grids["norman"]!.map(Array.init)
+        let extra = layout == "dvorak" ? "/" : "'"
         var columns: [Character: String] = [:], home: [UInt16: Character] = [:], own: [Character: Character] = [:]
         if hand == .all {
             for r in 0..<3 {
@@ -201,14 +289,14 @@ struct KeyMap: Equatable {
         } else if let hand {
             for r in 0..<3 {
                 for j in hand == .left ? 0..<5 : 5..<10 {
-                    columns[names[r][j]] = String([rows[r][j], rows[r][9 - j]]) + (hand == .left && r == 1 && j == 0 ? "'" : "")
+                    columns[names[r][j]] = String([rows[r][j], rows[r][9 - j]]) + (hand == .left && r == 1 && j == 0 && layout != "dvorak" ? "'" : "")
                     home[codes[r][j]] = names[r][j]
                     own[names[r][j]] = rows[r][j]
                 }
             }
         } else {
             for j in 0..<10 {
-                columns[names[1][j]] = String([rows[0][j], rows[1][j], rows[2][j]]) + (j == 9 ? "'" : "")
+                columns[names[1][j]] = String([rows[0][j], rows[1][j], rows[2][j]]) + (j == 9 ? extra : "")
                 home[codes[1][j]] = names[1][j]
                 own[names[1][j]] = rows[1][j]
             }

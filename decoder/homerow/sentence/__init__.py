@@ -1077,8 +1077,22 @@ def open_engine():
     recs, given = ([], None)
     spelled = _spelled([t for _, t in texts], [t for t, _ in recs]) if os.environ.get('HOMEROW_SENT_SPELLED', '').strip() not in ('', '0') else None
     right = spelled.right if spelled is not None else None
-    opening = os.environ.get('HOMEROW_SENT_OPENING', '').strip()
-    opening = enc(opening + '\n') if opening else []
+    custom_path = os.environ.get('HOMEROW_CUSTOM_WORDS') or os.path.join(
+        os.path.expanduser(os.environ.get('NAIMER_SUPPORT') or '~/Library/Application Support/Naimer Keyboard'),
+        'custom-words.txt',
+    )
+    custom_lines = []
+    if os.path.isfile(custom_path):
+        try:
+            with open(custom_path, encoding='utf-8', errors='replace') as cf:
+                custom_lines = [ln.strip() for ln in cf if ln.strip() and not ln.lstrip().startswith('#')]
+        except OSError:
+            custom_lines = []
+    opening_text = os.environ.get('HOMEROW_SENT_OPENING', '').strip()
+    if custom_lines:
+        hint = 'Custom vocabulary: ' + ', '.join(custom_lines[:100]) + '.'
+        opening_text = (opening_text + '\n' + hint) if opening_text else hint
+    opening = enc(opening_text + '\n') if opening_text else []
     if mem is not None:
         for p, t in texts:
             t = t if right is None else right(t)
@@ -1154,6 +1168,8 @@ def open_engine():
                 live.own |= WD.words_in(ln.split('\t')[0])
         for t in named:
             live.own |= WD.words_in(t)
+        for ln in custom_lines:
+            live.own |= WD.words_in(ln)
     live.pause_sent = float(os.environ.get('HOMEROW_SENT_PAUSE_SENT') or 1)
     if live.pause_sent > 1:
         live.breaks = live.T.breaks(tok)
@@ -1185,6 +1201,12 @@ def open_engine():
         for t in [t for _, t in texts] + [_part('front', _text, p) for p in _files('HOMEROW_SENT_FRONT')]:
             if t is not None:
                 live.expect.feed(t if right is None else right(t))
+        if newer:
+            live.expect.feed(newer)
+        if custom_lines:
+            custom_blob = ' '.join(custom_lines)
+            for _ in range(5):
+                live.expect.feed(custom_blob)
         live.expect.make()
     share = sites_setting()
     if share > 0:

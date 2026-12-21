@@ -1,8 +1,12 @@
-# The ten home-row keys and the characters each one stands for, on QWERTY or Norman, or one hand's 15 keys, or all 26 letters'.
+# The ten home-row keys and the characters each one stands for across supported layouts, one hand's 15 keys, or all 26 letters.
 import os
 import sys
 QWERTY = {'a': 'qaz', 's': 'wsx', 'e': 'edc', 't': 'rfv', 'g': 'tgb', 'y': 'yhn', 'n': 'ujm', 'i': 'ik,', 'o': 'ol.', 'h': "p;/'"}
 NORMAN = {'a': 'qaz', 's': 'wsx', 'e': 'dec', 't': 'ftv', 'g': 'kgb', 'y': 'jyp', 'n': 'unm', 'i': 'ri,', 'o': 'lo.', 'h': ";h/'"}
+COLEMAK = {'a': 'qaz', 's': 'wrx', 'e': 'fsc', 't': 'ptv', 'g': 'gdb', 'y': 'jhk', 'n': 'lnm', 'i': 'ue,', 'o': 'yi.', 'h': ";o/'"}
+DVORAK = {'a': "'a;", 's': ',oq', 'e': '.ej', 't': 'puk', 'g': 'yix', 'y': 'fdb', 'n': 'ghm', 'i': 'ctw', 'o': 'rnv', 'h': 'lsz/'}
+QWERTZ = {'a': 'qay', 's': 'wsx', 'e': 'edc', 't': 'rfv', 'g': 'tgb', 'y': 'zhn', 'n': 'ujm', 'i': 'ik,', 'o': 'ol.', 'h': "p;/'"}
+LAYOUTS = {'qwerty': QWERTY, 'norman': NORMAN, 'colemak': COLEMAK, 'dvorak': DVORAK, 'qwertz': QWERTZ}
 
 def _setting(env, name):
     v = os.environ.get(env, '').strip().lower()
@@ -15,7 +19,8 @@ def _setting(env, name):
     return v
 
 def _layout():
-    return 'norman' if _setting('HOMEROW_LAYOUT', 'layout') == 'norman' else 'qwerty'
+    v = _setting('HOMEROW_LAYOUT', 'layout')
+    return v if v in LAYOUTS else 'qwerty'
 
 def _hand():
     v = os.environ.get('HOMEROW_HAND', '').strip().lower()
@@ -24,7 +29,7 @@ def _hand():
     return v if v in ('right', 'left', 'all') else ''
 LAYOUT = _layout()
 HAND = _hand()
-COLUMNS = dict(NORMAN if LAYOUT == 'norman' else QWERTY)
+COLUMNS = dict(LAYOUTS[LAYOUT])
 SHIFTED = {':': ';', '?': '/', '"': "'", '<': ',', '>': '.'}
 HOME_KEYS = 'asetgynioh'
 KEY_OF = {}

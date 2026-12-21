@@ -1,18 +1,23 @@
-// The running app: menu bar controller, on/off state, idle model unloading, login item, updates, and key engine.
+// The running app: menu bar controller, on/off state, per-app auto-pause, HUDs, model manager, login item, updates, and key engine.
 import Cocoa
 
 final class AppDelegate: NSObject, NSApplicationDelegate {
     private var port: CFMessagePort?
     private var statusMenu: StatusMenu?
     private let keymapPanel = KeymapPanel()
+    private let candidatePanel = CandidatePanel()
+    private let dictionaryPanel = DictionaryPanel()
     private var engine: Engine?
     private var waitingForTrust: Timer?
     private var idleUnloadTimer: Timer?
     private var unlockObserver: NSObjectProtocol?
+    private var frontAppObserver: NSObjectProtocol?
+    private var lastExternalApp: (id: String, name: String)?
     private(set) var isOn = false
     private var isLoading = false
     private var toggle: DoubleTap?
     private var checkingUpdates = false
+    private var modelTaskStatus: String?
     private var termSource: DispatchSourceSignal?
     private var trustWatch: Timer?
     static let trustEvery: TimeInterval = 2
@@ -25,7 +30,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             "maxRewriteChars": 400, "rewriteWords": 50, "slips": true,
             "chatNames": true, "wordDeleteByField": true, "autoUnloadIdle": true,
             "autoUnloadSeconds": Self.defaultIdleUnloadSeconds,
+            "candidateBar": true, "codePassthrough": true,
         ])
+        trackFrontmostApp()
         port = Control.serve { [weak self] cmd in self?.command(cmd) ?? "off" }
         Log.event("app-started", [("trusted", Permission.trusted ? 1 : 0)])
         statusMenu = StatusMenu(actions: makeMenuActions())
@@ -45,21 +52,54 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         termSource = term
     }
 
+    private func trackFrontmostApp() {
+        let ownId = Bundle.main.bundleIdentifier
+        func record(_ app: NSRunningApplication?) {
+            guard let app, let id = app.bundleIdentifier, id != ownId else { return }
+            let name = app.localizedName ?? id
+            lastExternalApp = (id, name)
+            refreshMenuIcon()
+        }
+        record(NSWorkspace.shared.frontmostApplication)
+        frontAppObserver = NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.didActivateApplicationNotification, object: nil, queue: .main
+        ) { [weak self] note in
+            let app = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication
+            guard let self, let app, let id = app.bundleIdentifier, id != ownId else { return }
+            self.lastExternalApp = (id, app.localizedName ?? id)
+            self.candidatePanel.hide()
+            self.refreshMenuIcon()
+        }
+    }
+
     private func makeMenuActions() -> StatusMenu.Actions {
         StatusMenu.Actions(
             snapshot: { [weak self] in self?.snapshot() ?? StatusMenu.Snapshot(
                 isOn: false, isLoading: false, trusted: false, decoderRunning: false,
-                decoderMemoryMB: nil, lastDecodeMs: nil, activeModelName: "Default Model", keymapOpen: false) },
+                decoderMemoryMB: nil, lastDecodeMs: nil, activeModelName: "Default Model",
+                keymapOpen: false, frontAppId: nil, frontAppName: nil, frontAppPaused: false,
+                statsSummary: SessionStats.shared.summaryLine(), modelTaskStatus: nil) },
             toggleKeyboard: { [weak self] in
                 guard let self else { return }
                 self.setOn(!self.isOn)
             },
+            togglePauseFrontApp: { [weak self] in self?.togglePauseFrontApp() },
+            unpauseApp: { [weak self] id in self?.unpauseApp(id) },
+            clearPausedApps: { [weak self] in self?.clearPausedApps() },
             requestAccessibility: { [weak self] in self?.openAccessibilitySettings() },
             toggleKeymap: { [weak self] in self?.keymapPanel.toggle() },
+            openPracticeDrills: { Self.openPracticeDrills() },
+            openCustomDictionary: { [weak self] in self?.openCustomDictionary() },
+            selectTypingMode: { [weak self] mode in self?.selectTypingMode(mode) },
             selectModel: { [weak self] model in self?.selectModel(model) },
+            runModelTask: { [weak self] task in self?.runModelTask(task) },
             selectLayout: { [weak self] layout in self?.selectLayout(layout) },
+            selectToggleKey: { [weak self] key in self?.selectToggleKey(key) },
+            setCandidateBar: { [weak self] on in self?.setCandidateBar(on) },
+            setCodePassthrough: { [weak self] on in self?.setCodePassthrough(on) },
             setLearning: { [weak self] on in self?.setLearning(on) },
             clearLearnedData: { [weak self] in self?.clearLearnedData() },
+            resetTodayStats: { [weak self] in self?.resetTodayStats() },
             setReadAbove: { [weak self] on in self?.setEngineBool(key: "readAbove", value: on) },
             setSlips: { [weak self] on in self?.setEngineBool(key: "slips", value: on) },
             setAutoUnload: { [weak self] on in self?.setAutoUnload(on) },
@@ -76,6 +116,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     private func snapshot() -> StatusMenu.Snapshot {
         let memMB = engine?.decoderPid.flatMap { Memory.process($0)?.footprintMB }
+        let pausedSet = Set(UserDefaults.standard.stringArray(forKey: "pausedApps") ?? [])
+        let appId = lastExternalApp?.id
         return StatusMenu.Snapshot(
             isOn: isOn,
             isLoading: isLoading,
@@ -84,7 +126,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             decoderMemoryMB: memMB,
             lastDecodeMs: engine?.lastDecodeMs,
             activeModelName: StatusMenu.activeModelDisplayName(),
-            keymapOpen: keymapPanel.isVisible
+            keymapOpen: keymapPanel.isVisible,
+            frontAppId: appId,
+            frontAppName: lastExternalApp?.name,
+            frontAppPaused: appId.map { pausedSet.contains($0) } ?? false,
+            statsSummary: SessionStats.shared.summaryLine(),
+            modelTaskStatus: modelTaskStatus
         )
     }
 
@@ -144,6 +191,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 Log.event("off-left-option-hand-alone")
                 self.setOn(false)
             }
+            e.onCandidates = { [weak self, weak e] items, selected in
+                guard let self, let e else { return }
+                self.candidatePanel.update(items: items, selected: selected, frontPid: e.currentFrontPid) { [weak e] idx in
+                    e?.pickCandidateFromUI(idx)
+                }
+            }
+            e.reloadPreferences()
             guard e.start() else {
                 Log.event("on-failed")
                 retryAtUnlock()
@@ -164,6 +218,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             trustWatch?.invalidate()
             trustWatch = nil
             stopRetry()
+            candidatePanel.hide()
             engine?.stop()
             isOn = false
             isLoading = false
@@ -172,6 +227,226 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             Log.event("off")
         }
     }
+
+    // MARK: - Per-App Auto-Pause
+
+    private func togglePauseFrontApp() {
+        guard let app = lastExternalApp else { return }
+        let d = UserDefaults.standard
+        var paused = Set(d.stringArray(forKey: "pausedApps") ?? [])
+        var names = d.dictionary(forKey: "pausedAppNames") as? [String: String] ?? [:]
+        if paused.contains(app.id) {
+            paused.remove(app.id)
+            Banner.show("Resumed in \(app.name)", "Naimer Keyboard", seconds: 1.4)
+        } else {
+            paused.insert(app.id)
+            names[app.id] = app.name
+            Banner.show("Paused in \(app.name)", "Naimer Keyboard", seconds: 1.4)
+        }
+        d.set(Array(paused).sorted(), forKey: "pausedApps")
+        d.set(names, forKey: "pausedAppNames")
+        d.synchronize()
+        engine?.reloadPreferences()
+        refreshMenuIcon()
+    }
+
+    private func unpauseApp(_ id: String) {
+        let d = UserDefaults.standard
+        var paused = Set(d.stringArray(forKey: "pausedApps") ?? [])
+        paused.remove(id)
+        d.set(Array(paused).sorted(), forKey: "pausedApps")
+        d.synchronize()
+        engine?.reloadPreferences()
+        refreshMenuIcon()
+    }
+
+    private func clearPausedApps() {
+        let d = UserDefaults.standard
+        d.removeObject(forKey: "pausedApps")
+        d.synchronize()
+        engine?.reloadPreferences()
+        refreshMenuIcon()
+    }
+
+    // MARK: - Custom Dictionary & Drills
+
+    private func openCustomDictionary() {
+        dictionaryPanel.show { [weak self] in
+            guard let self else { return }
+            self.restartDecoder()
+            Banner.show("Custom dictionary saved", "Reloading decoder with pinned words", seconds: 2.0)
+        }
+    }
+
+    private static func openPracticeDrills() {
+        let fm = FileManager.default
+        var candidates = [
+            StatusMenu.supportDir + "/rt/current/docs/drill.html",
+        ]
+        if let res = Bundle.main.resourcePath {
+            candidates.append(res + "/drill.html")
+        }
+        for path in candidates where fm.fileExists(atPath: path) {
+            NSWorkspace.shared.open(URL(fileURLWithPath: path))
+            return
+        }
+        if let url = URL(string: "https://jackn11.github.io/naimer-keyboard/drill.html") {
+            NSWorkspace.shared.open(url)
+        }
+    }
+
+    // MARK: - Typing Mode & Toggle Shortcut
+
+    private func selectTypingMode(_ mode: StatusMenu.TypingMode) {
+        let d = UserDefaults.standard
+        switch mode {
+        case .tenKeys:
+            d.removeObject(forKey: "keys")
+            d.set("both", forKey: "hand")
+        case .allKeys:
+            d.set(26, forKey: "keys")
+        case .leftHand:
+            d.removeObject(forKey: "keys")
+            d.set("left", forKey: "hand")
+        case .rightHand:
+            d.removeObject(forKey: "keys")
+            d.set("right", forKey: "hand")
+        }
+        try? FileManager.default.removeItem(atPath: StatusMenu.supportDir + "/hand")
+        d.synchronize()
+
+        let wasOn = isOn
+        if wasOn { setOn(false) }
+        Keys.map = Keys.chosen()
+        toggle?.resetState()
+        keymapPanel.refreshIfVisible()
+        Log.event("mode-changed", [("keys", Double(Keys.map.homeKeys.count))])
+        Banner.show(mode.shortLabel, "Naimer Keyboard", seconds: 1.4)
+        if wasOn {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) { [weak self] in self?.setOn(true) }
+        } else {
+            engine?.shutdown()
+            refreshMenuIcon()
+        }
+    }
+
+    private func selectToggleKey(_ key: ToggleKey) {
+        ToggleKey.save(key)
+        toggle?.resetState()
+        keymapPanel.refreshIfVisible()
+        refreshMenuIcon()
+        Banner.show("Toggle key: \(key.shortLabel)", "Double-tap to switch On/Off", seconds: 1.6)
+    }
+
+    private func setCandidateBar(_ on: Bool) {
+        UserDefaults.standard.set(on, forKey: "candidateBar")
+        UserDefaults.standard.synchronize()
+        if !on { candidatePanel.hide() }
+    }
+
+    private func setCodePassthrough(_ on: Bool) {
+        UserDefaults.standard.set(on, forKey: "codePassthrough")
+        UserDefaults.standard.synchronize()
+        engine?.reloadPreferences()
+    }
+
+    private func resetTodayStats() {
+        SessionStats.shared.reset()
+        refreshMenuIcon()
+    }
+
+    // MARK: - Model Manager & Local Quantizer
+
+    private func runModelTask(_ task: StatusMenu.ModelTask) {
+        guard modelTaskStatus == nil else { return }
+        guard let scriptPath = Self.modelManagerScript() else {
+            Banner.show("Model manager unavailable", "manage_models.py was not found", seconds: 2.5)
+            return
+        }
+        let python = StatusMenu.supportDir + "/venv/bin/python"
+        guard FileManager.default.isExecutableFile(atPath: python) else {
+            Banner.show("Python runtime missing", "Expected venv at \(python)", seconds: 2.5)
+            return
+        }
+        let modelsDir = StatusMenu.supportDir + "/models"
+        let args: [String]
+        let statusLabel: String
+        let targetName: String
+
+        switch task {
+        case .quantizeLlama4Bit:
+            guard let src = StatusMenu.findLocalLlama8Bit() else {
+                Banner.show("No 8-bit Llama model found", "Install the default model first", seconds: 2.5)
+                return
+            }
+            targetName = "llama-3.2-1b-4bit"
+            statusLabel = "Quantizing Llama-3.2-1B to 4-bit…"
+            args = [scriptPath, "quantize", "--src", src, "--dst", modelsDir + "/" + targetName, "--bits", "4"]
+        case .downloadSmolLM4Bit:
+            targetName = "smollm2-360m-4bit"
+            statusLabel = "Downloading SmolLM2-360M (4-bit)…"
+            args = [scriptPath, "download", "--repo", "HuggingFaceTB/SmolLM2-360M",
+                    "--dst", modelsDir + "/" + targetName, "--bits", "4"]
+        case .downloadQwen06B4Bit:
+            targetName = "qwen3-0.6b-4bit"
+            statusLabel = "Downloading Qwen3-0.6B-Base (4-bit)…"
+            args = [scriptPath, "download", "--repo", "Qwen/Qwen3-0.6B-Base",
+                    "--dst", modelsDir + "/" + targetName, "--bits", "4"]
+        }
+
+        modelTaskStatus = statusLabel
+        refreshMenuIcon()
+        Banner.show(statusLabel, "Running in background", seconds: 2.2)
+
+        DispatchQueue.global(qos: .utility).async { [weak self] in
+            let p = Process()
+            p.executableURL = URL(fileURLWithPath: python)
+            p.arguments = args
+            var env = ProcessInfo.processInfo.environment
+            let home = NSHomeDirectory()
+            env["PATH"] = "\(home)/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin"
+            p.environment = env
+            let errPipe = Pipe()
+            p.standardOutput = FileHandle.nullDevice
+            p.standardError = errPipe
+            var ok = false
+            var errMsg = ""
+            do {
+                try p.run()
+                p.waitUntilExit()
+                ok = p.terminationStatus == 0
+                if !ok {
+                    let data = errPipe.fileHandleForReading.readDataToEndOfFile()
+                    errMsg = String(decoding: data, as: UTF8.self)
+                        .split(separator: "\n").last.map(String.init) ?? "exit status \(p.terminationStatus)"
+                }
+            } catch {
+                errMsg = error.localizedDescription
+            }
+            DispatchQueue.main.async {
+                guard let self else { return }
+                self.modelTaskStatus = nil
+                self.refreshMenuIcon()
+                if ok {
+                    self.selectModel(targetName)
+                    Banner.show("Model ready: \(targetName)", "Switched active decoder model", seconds: 2.5)
+                } else {
+                    Banner.show("Model task failed", errMsg, seconds: 3.5)
+                }
+            }
+        }
+    }
+
+    private static func modelManagerScript() -> String? {
+        let fm = FileManager.default
+        var paths = [StatusMenu.supportDir + "/rt/current/scripts/manage_models.py"]
+        if let res = Bundle.main.resourcePath {
+            paths.append(res + "/manage_models.py")
+        }
+        return paths.first { fm.fileExists(atPath: $0) }
+    }
+
+    // MARK: - Idle Unload & Decoder Control
 
     private func scheduleIdleUnloadIfNeeded() {
         cancelIdleUnload()
@@ -234,7 +509,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     private func selectLayout(_ layout: String) {
-        let normalized = layout == "norman" ? "norman" : "qwerty"
+        let normalized = Keys.supportedLayouts.contains(layout.lowercased()) ? layout.lowercased() : "qwerty"
         let support = StatusMenu.supportDir
         try? FileManager.default.createDirectory(atPath: support, withIntermediateDirectories: true)
         try? (normalized + "\n").write(toFile: support + "/layout", atomically: true, encoding: .utf8)
@@ -323,7 +598,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             Self.writeAppLaunchAgent()
             Self.runLaunchctl(["enable", "gui/\(uid)/com.jacknaimer.naimer-keyboard"])
         } else {
-            // Remove the plist and disable the service without booting out the currently running process.
             try? FileManager.default.removeItem(atPath: StatusMenu.launchAgentPath)
             Self.runLaunchctl(["disable", "gui/\(uid)/com.jacknaimer.naimer-keyboard"])
         }
@@ -397,6 +671,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         Keys.keep(all: all)
         setOn(false)
         Keys.map = Keys.chosen()
+        keymapPanel.refreshIfVisible()
         Log.event("keys-changed", [("keys", Double(Keys.map.homeKeys.count))])
         Banner.show(all ? "26 keys" : Keys.map.hand == nil ? "10 keys" : "One hand", "Naimer Keyboard", seconds: 1)
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) { [weak self] in self?.setOn(true) }
@@ -445,6 +720,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private func quit() {
         cancelIdleUnload()
         keymapPanel.hide()
+        candidatePanel.hide()
+        dictionaryPanel.close()
+        if let obs = frontAppObserver {
+            NSWorkspace.shared.notificationCenter.removeObserver(obs)
+            frontAppObserver = nil
+        }
         engine?.stop()
         engine?.shutdown()
         Log.event("quit")

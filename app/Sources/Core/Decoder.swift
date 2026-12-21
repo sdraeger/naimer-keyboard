@@ -140,6 +140,7 @@ final class ServerDecoder: DecoderClient {
         var e = [
             "HOME": NSHomeDirectory(), "PATH": "/usr/bin:/bin:/usr/sbin:/sbin", "LANG": "en_US.UTF-8",
             "PYTHONDONTWRITEBYTECODE": "1", "PYTHONUNBUFFERED": "1",
+            "HOMEROW_LAYOUT": Keys.layoutName,
         ]
         if let hand { e["HOMEROW_HAND"] = hand.rawValue }
         return e
@@ -165,6 +166,7 @@ final class ServerDecoder: DecoderClient {
     var onReady: (() -> Void)?
     var onNotReady: (() -> Void)?
     var onEvent: ((StaticString, [(String, Double)]) -> Void)?
+    var onDecodeMs: ((Double) -> Void)?
     private(set) var lastDecodeMs: Double?
     private(set) var lastDecodeBy: String?
     var keyTime: Double?
@@ -994,13 +996,17 @@ final class ServerDecoder: DecoderClient {
     func decode(_ request: DecodeRequest, wait: TimeInterval, late: ((String) -> Void)?,
                 final: (([FinalWord]) -> Void)?) -> String? {
         let r = send(body("decode", request), wait: wait, late: late.map { cb in { [weak self] obj in
-            self?.lastDecodeMs = obj["ms"] as? Double
+            let ms = obj["ms"] as? Double
+            self?.lastDecodeMs = ms
             self?.lastDecodeBy = obj["by"] as? String
+            if let ms { DispatchQueue.main.async { self?.onDecodeMs?(ms) } }
             if let t = obj["text"] as? String { cb(t) }
         } }, final: final)
         if let r {
-            lastDecodeMs = r["ms"] as? Double
+            let ms = r["ms"] as? Double
+            lastDecodeMs = ms
             lastDecodeBy = r["by"] as? String
+            if let ms { onDecodeMs?(ms) }
         }
         return r?["text"] as? String
     }

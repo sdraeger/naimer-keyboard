@@ -42,6 +42,7 @@ final class Typist {
     var onCorrection: ((Int, String) -> Bool)?
     var mayCorrect: (() -> Bool)?
     var onLatePick: ((Bool) -> Void)?
+    var onCandidates: (([String], Int) -> Void)?
     var onRecord: ((Note) -> Void)?
     struct ListNote {
         var kind: String
@@ -159,8 +160,92 @@ final class Typist {
         case run(index: Int)
         case late(id: Int)
     }
+    private var candidatesVisible = false
+    private var suppressCandidateEmit = false
+    var hasActiveCandidates: Bool { candidatesVisible }
+
     private var shiftStep: ShiftStep? {
-        didSet { if shiftStep != nil { listMoves += 1 } }
+        didSet {
+            if shiftStep != nil { listMoves += 1 }
+            if !suppressCandidateEmit { emitCandidates() }
+        }
+    }
+
+    private func emitCandidates() {
+        switch shiftStep {
+        case let .word(_, _, options, index, _)?:
+            let items = options.prefix(5).map { String($0) }
+            candidatesVisible = !items.isEmpty
+            onCandidates?(items, index < items.count ? index : 0)
+        case let .run(index)?:
+            guard let c = runCycle, !c.entries.isEmpty else {
+                dismissCandidates()
+                return
+            }
+            var ranges: [Range<Int>] = []
+            for entry in c.entries {
+                for p in entry where !ranges.contains(p.keys) { ranges.append(p.keys) }
+            }
+            ranges.sort { $0.lowerBound < $1.lowerBound }
+            let baseText = ranges.compactMap { r in
+                c.base.first(where: { $0.keys == r }).map { String($0.shown) }
+            }.joined(separator: " ")
+            var items = [baseText.isEmpty ? "Original" : baseText]
+            for entry in c.entries.prefix(4) {
+                let label = ranges.compactMap { r in
+                    if let p = entry.first(where: { $0.keys == r }) { return String(p.shown) }
+                    return c.base.first(where: { $0.keys == r }).map { String($0.shown) }
+                }.joined(separator: " ")
+                items.append(label)
+            }
+            let selected = index + 1
+            candidatesVisible = items.count > 1
+            onCandidates?(items, selected >= 0 && selected < items.count ? selected : 0)
+        case .late?:
+            break
+        case nil:
+            dismissCandidates()
+        }
+    }
+
+    func dismissCandidates() {
+        guard candidatesVisible else { return }
+        candidatesVisible = false
+        onCandidates?([], -1)
+    }
+
+    func pickCandidate(_ idx: Int) -> Outcome? {
+        guard candidatesVisible, idx >= 0 else { return nil }
+        switch shiftStep {
+        case let .word(r, keys, options, _, alone)?:
+            guard idx < options.count, var c = cycle, c.range == r, c.keys == keys,
+                  r.upperBound <= typed.count, Array(typed[r]) == keys,
+                  r.lowerBound >= wall, alone || r.lowerBound >= frozen else {
+                dismissCandidates()
+                return nil
+            }
+            c.index = idx
+            cycle = c
+            dismissCandidates()
+            onCount?("candidate-picked-number")
+            return choose(r, options[idx], alone: alone)
+        case .run?:
+            guard var c = runCycle, idx <= c.entries.count,
+                  c.keys == typed, c.stamps == stamps, c.frozen == frozen, c.showing == parts else {
+                dismissCandidates()
+                return nil
+            }
+            c.index = idx - 1
+            suppressCandidateEmit = true
+            let out = showRun(c)
+            suppressCandidateEmit = false
+            dismissCandidates()
+            onCount?("candidate-picked-number")
+            return out
+        default:
+            dismissCandidates()
+            return nil
+        }
     }
     private var listMoves = 0
     private struct LatePick {
@@ -402,6 +487,7 @@ final class Typist {
         lastWasLate = true
         cycle = nil
         runCycle = nil
+        dismissCandidates()
         catchUp()
     }
 
@@ -457,6 +543,7 @@ final class Typist {
         limitedByWall = false
         cycle = nil
         runCycle = nil
+        dismissCandidates()
     }
 
     func pauseLooked(held: Bool) {
@@ -524,6 +611,7 @@ final class Typist {
             stays = true
             return deleteWord()
         }
+        if k.keyCode != Keys.forwardDelete { dismissCandidates() }
         if !m.intersection(.shortcut).isEmpty { return endByKey(asShown: asShown) }
         switch k.keyCode {
         case Keys.backspace:
@@ -730,6 +818,7 @@ final class Typist {
         guard isComposing else { return }
         cycle = nil
         runCycle = nil
+        dismissCandidates()
         tailHeld = nil
         crossed += 1
         firstWordChanges += 1
@@ -989,6 +1078,7 @@ final class Typist {
         decoderFirst = [:]
         cycle = nil
         runCycle = nil
+        dismissCandidates()
         waiting = []
         waitOver = []
         heldFinals = []
@@ -1391,6 +1481,7 @@ final class Typist {
         chosen.removeAll { $0.range.upperBound > n }
         cycle = nil
         runCycle = nil
+        dismissCandidates()
         if cut, let p = parts.first(where: { $0.keys.lowerBound == n && $0.whole }), let i = Self.splitAt(p.shown) {
             parts.removeAll { $0.keys.lowerBound >= n }
             typeOut(Array(p.shown[...i]), hand: goneHand)

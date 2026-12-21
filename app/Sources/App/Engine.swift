@@ -9,8 +9,56 @@ final class Engine {
     var onModel: ((Bool) -> Void)?
     var onTrustLost: (() -> Void)?
     var onHandOff: (() -> Void)?
+    var onCandidates: (([String], Int) -> Void)?
     var modelUp: Bool { decoder.isReady }
     var handState: String { decoder.handState?.rawValue ?? "" }
+    var currentFrontPid: pid_t { frontPid }
+
+    private var pausedApps: Set<String> = []
+    private var codePassthroughOn = true
+    private var codeTokenActive = false
+    private var codeTokenChars = ""
+
+    static let codeEditors: Set<String> = [
+        "com.microsoft.VSCode", "com.microsoft.VSCodeInsiders", "com.todesktop.230313mzl4w4u92",
+        "com.apple.dt.Xcode", "dev.zed.Zed", "com.exafunction.windsurf",
+        "com.sublimetext.4", "com.sublimetext.3", "com.panic.Nova",
+    ]
+    private static let candidateDigits: [UInt16: Int] = [18: 0, 19: 1, 20: 2, 21: 3, 23: 4]
+
+    static func isCodeApp(_ bundleId: String?) -> Bool {
+        guard let id = bundleId, !id.isEmpty else { return false }
+        return FieldWatch.terminals.contains(id) || codeEditors.contains(id) || id.hasPrefix("com.jetbrains.")
+    }
+
+    func reloadPreferences() {
+        let d = UserDefaults.standard
+        pausedApps = Set(d.stringArray(forKey: "pausedApps") ?? [])
+        codePassthroughOn = d.object(forKey: "codePassthrough") == nil || d.bool(forKey: "codePassthrough")
+        if isPausedApp && typist.isComposing {
+            typist.endRun()
+            resetCodeToken()
+        }
+    }
+
+    var isPausedApp: Bool {
+        guard let app = frontApp else { return false }
+        return pausedApps.contains(app)
+    }
+
+    private func resetCodeToken() {
+        codeTokenActive = false
+        codeTokenChars = ""
+    }
+
+    func pickCandidateFromUI(_ index: Int) {
+        guard let tap, !isPausedApp, authReason() == nil, frontGate.changeAllowed(frontNow()),
+              let outcome = typist.pickCandidate(index) else { return }
+        if case let .edit(d, t) = outcome {
+            tap.correct(deleteCount: d, text: t, clearingSuggestion: field.on && field.spotlight)
+            SessionStats.shared.noteCorrection()
+        }
+    }
     private let typist: Typist
     private var tap: KeyTap?
     private let watch = FieldWatch()
@@ -212,6 +260,11 @@ final class Engine {
         if fd > 0 { s.finalDeadline = fd / 1000 }
         s.pauseHold = (d.object(forKey: "pauseHoldMs") == nil ? Engine.pauseHoldDefaultMs : min(max(d.double(forKey: "pauseHoldMs"), 0), 1000)) / 1000
         typist = Typist(decoder: decoder, settings: s)
+        reloadPreferences()
+        decoder.onDecodeMs = { ms in SessionStats.shared.noteDecode(ms: ms) }
+        typist.onCandidates = { [weak self] items, selected in
+            self?.onCandidates?(items, selected)
+        }
         decoder.onEvent = { [weak self] name, fields in
             Log.event(name, fields)
             if "\(name)" == "decoder-died" {
@@ -258,6 +311,7 @@ final class Engine {
         }
         typist.onEnded = { [weak self] screen in
             guard let self else { return }
+            SessionStats.shared.noteRunEnded(screen: screen)
             self.applyLine(self.fieldLine.ended(screen))
             self.runOver()
             self.barEmptied = screen.isEmpty
@@ -483,6 +537,9 @@ final class Engine {
             let app = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication
             self.frontApp = app?.bundleIdentifier
             self.frontPid = app?.processIdentifier ?? 0
+            self.resetCodeToken()
+            if self.isPausedApp && self.typist.isComposing { self.typist.endRun() }
+            self.typist.dismissCandidates()
             self.frontGate.focusUnknown(pid: self.frontPid)
             self.field.spotlightShortcut = SuggestingField.spotlightShortcut(hotKey: Self.spotlightHotKey())
             self.ahead.left()
@@ -540,6 +597,8 @@ final class Engine {
     }
 
     func stop() {
+        resetCodeToken()
+        typist.dismissCandidates()
         passwordLine = false
         passwordLines.dropped()
         aloneEvent(alone.homeRow(on: false))
@@ -693,6 +752,11 @@ final class Engine {
     }
 
     private func key(_ k: TapKey) -> TapAction {
+        if isPausedApp {
+            if typist.isComposing { typist.endRun() }
+            resetCodeToken()
+            return .pass
+        }
         alone.anyKey()
         if let a = spaceAsShift(k) {
             alone.held(Keys.space, at: k.time)
@@ -702,12 +766,35 @@ final class Engine {
         markAt = nil
         if !(k.keyCode == Keys.forwardDelete && typist.settings.forwardDeleteNext) { typist.dropLatePick(.key) }
         if let r = authReason() {
+            resetCodeToken()
+            typist.dismissCandidates()
             barTextMoved()
             return authPass(r)
         }
         if terminalPassword(k) {
+            resetCodeToken()
+            typist.dismissCandidates()
             barTextMoved()
             return authPass(.terminalPassword)
+        }
+        if typist.hasActiveCandidates, !k.isRepeat,
+           k.flags.intersection([.maskCommand, .maskControl, .maskAlternate, .maskShift]).isEmpty {
+            if k.keyCode == Keys.escape {
+                typist.dismissCandidates()
+                return .swallow
+            }
+            if let idx = Self.candidateDigits[k.keyCode], let outcome = typist.pickCandidate(idx) {
+                SessionStats.shared.noteCorrection()
+                if case let .edit(d, t) = outcome {
+                    return field.on && field.spotlight
+                        ? .replaceClearingSuggestion(deleteCount: d, text: t)
+                        : .replace(deleteCount: d, text: t)
+                }
+                return .swallow
+            }
+        }
+        if let passAction = handleCodeToken(k) {
+            return passAction
         }
         let hand = aloneKey(k)
         if !k.isRepeat { keyWait.took(pressed: k.time, at: ProcessInfo.processInfo.systemUptime).forEach { count($0) } }
@@ -898,8 +985,51 @@ final class Engine {
 
     private static func spaceIsDown() -> Bool { CGEventSource.keyState(.combinedSessionState, key: CGKeyCode(Keys.space)) }
 
+    private func handleCodeToken(_ k: TapKey) -> TapAction? {
+        guard codePassthroughOn, Self.isCodeApp(frontApp), !field.spotlightShown else {
+            resetCodeToken()
+            return nil
+        }
+        let hasMod = !k.flags.intersection([.maskCommand, .maskControl, .maskAlternate]).isEmpty
+        let boundaryCodes: Set<UInt16> = [Keys.space, Keys.returnKey, Keys.keypadEnter, Keys.escape, 48, 123, 124, 125, 126]
+        if hasMod || boundaryCodes.contains(k.keyCode) {
+            resetCodeToken()
+            return nil
+        }
+        if k.keyCode == Keys.backspace {
+            if !codeTokenChars.isEmpty { codeTokenChars.removeLast() }
+            if codeTokenChars.isEmpty { codeTokenActive = false }
+            return codeTokenActive ? .pass : nil
+        }
+        guard let ch = layout.character(keyCode: k.keyCode, shift: k.flags.contains(.maskShift)) else {
+            return codeTokenActive ? .pass : nil
+        }
+        if codeTokenActive {
+            if codeTokenChars.count < 128 { codeTokenChars.append(ch) }
+            return .pass
+        }
+        let startTrigger: Set<Character> = ["-", "/", "_", "~", "$", "@", "\\"]
+        let isStart = codeTokenChars.isEmpty && startTrigger.contains(ch)
+        let isMid = ch == "_" || ch == "/" || ch == "\\"
+            || (ch == ":" && codeTokenChars.last == ":")
+            || (ch == "-" && codeTokenChars.last == "-")
+            || (ch == ">" && (codeTokenChars.last == "-" || codeTokenChars.last == "="))
+        if isStart || isMid {
+            codeTokenActive = true
+            if codeTokenChars.count < 128 { codeTokenChars.append(ch) }
+            count("code-token-pass")
+            if typist.isComposing, let (d, t) = typist.finishRun(), (d > 0 || !t.isEmpty) {
+                return .replaceThenPass(deleteCount: d, text: t)
+            }
+            if typist.isComposing { typist.endRun() }
+            return .pass
+        }
+        if codeTokenChars.count < 128 { codeTokenChars.append(ch) }
+        return nil
+    }
+
     private func shiftEvent(_ code: UInt16, down: Bool, at time: TimeInterval) {
-        if authReason() != nil || passwordLine {
+        if isPausedApp || authReason() != nil || passwordLine {
             edit.pair.reset()
             return
         }
@@ -1265,6 +1395,7 @@ final class Engine {
         if started && typist.isComposing { runStarted() }
         if typist.isComposing {
             runKeys += 1
+            SessionStats.shared.noteKey(at: t0)
             kindNote(started: started)
         }
         if started { barTextStarted() }
@@ -2314,6 +2445,8 @@ final class Engine {
     private func breakRun(_ reason: String) {
         defer { runEnded() }
         frontGate.mayHaveMoved()
+        resetCodeToken()
+        typist.dismissCandidates()
         passwordLine = false
         passwordLines.dropped()
         if reason == "mouse" { typist.dropLatePick(.click) }
@@ -2435,6 +2568,7 @@ final class Engine {
 
     private func count(_ name: String) {
         counts[name, default: 0] += 1
+        if name == "shifts-changed" { SessionStats.shared.noteCorrection() }
         if name.hasPrefix("run-ended-") { runCause = String(name.dropFirst(10)) }
         changedWords.note(name)
         if name.hasSuffix("-held") || name.hasSuffix("-held-back") {

@@ -2,7 +2,14 @@
 # 26 keys (naimer-keyboard keys): each letter key stands for its own character only.
 import os
 import sys
-GRIDS = {'qwerty': ('qwertyuiop', 'asdfghjkl;', 'zxcvbnm,./'), 'norman': ('qwdfkjurl;', 'asetgynioh', 'zxcvbpm,./')}
+GRIDS = {
+    'qwerty': ('qwertyuiop', 'asdfghjkl;', 'zxcvbnm,./'),
+    'norman': ('qwdfkjurl;', 'asetgynioh', 'zxcvbpm,./'),
+    'colemak': ('qwfpgjluy;', 'arstdhneio', 'zxcvbkm,./'),
+    'dvorak': ("',.pyfgcrl", 'aoeuidhtns', ';qjkxbmwvz'),
+    'qwertz': ('qwertzuiop', 'asdfghjkl;', 'yxcvbnm,./'),
+}
+EXTRA_COL9 = {'dvorak': '/'}
 NAMES = GRIDS['norman']
 TEN = NAMES[1]
 APOSTROPHE_COLUMN = 9
@@ -28,7 +35,8 @@ def setting(name):
 
 def ten_columns(layout):
     top, home, bottom = GRIDS[layout]
-    return {TEN[j]: top[j] + home[j] + bottom[j] + ("'" if j == APOSTROPHE_COLUMN else '') for j in range(10)}
+    extra = EXTRA_COL9.get(layout, "'")
+    return {TEN[j]: top[j] + home[j] + bottom[j] + (extra if j == APOSTROPHE_COLUMN else '') for j in range(10)}
 
 def hand_columns(layout, hand, rows):
     cols = HANDS[hand]
@@ -45,7 +53,7 @@ def hand_columns(layout, hand, rows):
     out = {}
     for r in range(3):
         for j in cols:
-            out[NAMES[r][j]] = grid[r][j] + grid[r][9 - j] + ("'" if hand == 'left' and (r, j) == LEFT_APOSTROPHE else '')
+            out[NAMES[r][j]] = grid[r][j] + grid[r][9 - j] + ("'" if hand == 'left' and (r, j) == LEFT_APOSTROPHE and layout != 'dvorak' else '')
     return out
 
 def place_of(name):
@@ -100,7 +108,7 @@ def ignored(name, value, means):
 def chosen():
     layout, hand = (setting('HOMEROW_LAYOUT').lower(), setting('HOMEROW_HAND').lower())
     if layout and layout not in GRIDS:
-        ignored('HOMEROW_LAYOUT', layout, 'not set (qwerty or norman)')
+        ignored('HOMEROW_LAYOUT', layout, 'not set (qwerty, norman, colemak, dvorak, or qwertz)')
         layout = ''
     if hand == 'both':
         hand = ''
