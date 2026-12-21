@@ -1,5 +1,5 @@
-# The file that keeps your own slip rates between runs (slips.json in the keyboard's folder, while learning is on): about
-# 90 pairs of counts and the file's version, nothing else.
+# The file that keeps your own slip rates between runs (slips.json in the keyboard's folder, while learning is on): a few
+# hundred counts and the file's version, nothing else.
 import json
 import os
 import sys
@@ -27,6 +27,7 @@ class Counts:
         self.now = now
         self.online = None
         self.online_dump = None
+        self.words, self.slips, self.pairs, self.gaps = ({}, {}, {}, 0)
         self.dirty, self.saved_at = (False, now())
         if self.why is None:
             self._load()
@@ -82,8 +83,18 @@ class Counts:
 
     def _gap(self, a, b):
         return None
-HOME = 'asetgynioh'
+from homerow import hands as _HD
+from homerow import keymap as _KM
+ALL = getattr(_KM, 'HAND', '') == 'all'
+HOME = _KM.HOME_KEYS if ALL else 'asetgynioh'
 COL = {k: i for i, k in enumerate(HOME)}
+_NEXT = {COL[a]: frozenset((COL[b] for b in bs)) for a, bs in _HD.neighbours(HOME).items()} if ALL else None
+
+def name(c):
+    return chr(48 + c)
+
+def beside(a, b):
+    return abs(a - b) == 1 if _NEXT is None else b in _NEXT[a]
 
 def one_slip(typed, meant):
     n, m = (len(typed), len(meant))
@@ -94,7 +105,7 @@ def one_slip(typed, meant):
             a, b = (COL.get(meant[i]), COL.get(typed[i]))
             if a is None or b is None:
                 return None
-            return ('near' if abs(a - b) == 1 else 'far', a, b, i)
+            return ('near' if beside(a, b) else 'far', a, b, i)
         if len(d) == 2 and d[1] == d[0] + 1 and (typed[d[0]] == meant[d[1]]) and (typed[d[1]] == meant[d[0]]):
             i = d[0]
             a, b = (COL.get(meant[i]), COL.get(meant[i + 1]))
@@ -113,7 +124,7 @@ def one_slip(typed, meant):
             nb = [COL.get(typed[j]) for j in (i - 1, i + 1) if 0 <= j < n]
             if b in nb:
                 k = ('doubled', 0)
-            elif any((x is not None and abs(x - b) == 1 for x in nb)):
+            elif any((x is not None and beside(x, b) for x in nb)):
                 k = ('stray', 1)
             else:
                 k = ('strayfar', 2)

@@ -182,6 +182,19 @@ public final class BarText {
         changed(now)
     }
 
+    public func tookIn(_ c: [Character], now: TimeInterval) {
+        guard on else { return }
+        if let l = left, !unsure, l.text.suffix(c.count).elementsEqual(c) {
+            keep(l, screens.last ?? [], now)
+            left = (Array(l.text.dropLast(c.count)), l.whole)
+            screens = []
+            changed(now, sure: now >= lookUntil)
+        } else {
+            screens = []
+            moved(now: now)
+        }
+    }
+
     public func ended(_ screen: [Character], now: TimeInterval) {
         guard on else { return }
         if let l = left {

@@ -50,6 +50,24 @@ def spans(line):
             a = i
     return out
 
+def align(typed, shown):
+    i = j = 0
+    out = []
+    while i < len(typed) and j < len(shown):
+        a, x = (typed[i], shown[j])
+        b, y = (typed[i + 1] if i + 1 < len(typed) else None, shown[j + 1] if j + 1 < len(shown) else None)
+        di, dj = (1, 1)
+        if a != x:
+            if y is not None and a == x + y:
+                dj = 2
+            elif b is not None and a + b == x:
+                di = 2
+            elif b is not None and y is not None and (a + b == x + y) and (b != y):
+                di, dj = (2, 2)
+        out.append((i, i + di, j, j + dj))
+        i, j = (i + di, j + dj)
+    return out if i == len(typed) and j == len(shown) else None
+
 def _words_end(s, m):
     sp = spans(s)
     return sp[m - 1][1] if 0 < m <= len(sp) else len(s) if m > len(sp) else 0
@@ -68,7 +86,7 @@ def _times(old, OT, L, t):
     return T
 
 class Attempt:
-    __slots__ = ('keys', 'finished', 'touched', 'way', 'shown', 'beam', 'last', 'S0', 'words', 'at', 'times', 'final', 'pre', 'full', 'after')
+    __slots__ = ('keys', 'finished', 'touched', 'way', 'shown', 'beam', 'last', 'S0', 'words', 'at', 'times', 'final', 'pre', 'full', 'after', 'space', 'place', 'word', 'seen')
 
     def __init__(self, keys, finished, touched, times=None, pre='', after=0):
         self.keys, self.finished, self.touched, self.way = (keys, finished, touched, False)
@@ -78,6 +96,10 @@ class Attempt:
         self.pre = pre
         self.full = None
         self.after = after
+        self.space = None
+        self.place = None
+        self.word = None
+        self.seen = ()
 
 def readings(S, q):
     out = {}
@@ -94,6 +116,8 @@ class Track:
     def __init__(self):
         self.ctx, self.F, self.typed, self.L = ('', '', '', None)
         self.T = []
+        self.shown = {}
+        self.cut = set()
         self.att = {}
         self.text = ''
         self.first, self.reach = ([], None)
@@ -120,7 +144,10 @@ class Track:
         self.T = _times(old, OT, L, t)
         if old is None:
             return
+        self.cut = {p for p in self.cut if p < len(L) and L[:p + 1] == old[:p + 1]}
         if L.startswith(old):
+            if self.top is not None and len(L) > len(old):
+                self.cut.add(len(old))
             self._done()
             self.top = None
             return
@@ -138,6 +165,7 @@ class Track:
             if a is None or (e > c and (not a.touched) and (a.keys != old[s:e])):
                 tt = [OT[s - 1] if 0 < s <= len(OT) else None] + [OT[i] if i < len(OT) else None for i in range(s, e)] + [OT[e] if e < len(OT) else t]
                 a = self.att[q] = Attempt(old[s:e], e < len(old) and old[e] in ' \n', e > c, tt, old[max(0, s - 3):s], max(0, self.top - e))
+                a.seen = tuple(self.shown.get(q, ()))
                 new.append(q)
             elif e > c and (not a.touched):
                 a.touched = True
@@ -181,6 +209,19 @@ class Track:
     def after(self, text):
         self.text = text
 
+    def see(self, text):
+        L = self.L or ''
+        sp, sh = (spans(L), text.split())
+        if not sp or len(sp) != len(sh):
+            return
+        q, (s, e) = (len(sp) - 1, sp[-1])
+        n = e - s + (1 if e < len(L) else 0)
+        x = self.shown.setdefault(q, [])
+        for k in [k for k in self.shown if k > q]:
+            del self.shown[k]
+        del x[n - 1:]
+        x += [None] * (n - 1 - len(x)) + [sh[-1]]
+
     def ended(self):
         self._done()
         att, self.att = (self.att, {})
@@ -198,9 +239,11 @@ class Track:
             n2 = nk[j + 1] if j + 1 < len(nk) else None
             n0 = nk[j - 1] if 1 <= j <= len(nk) else None
             kind = 'space'
+            both = lambda x, y: None if x.times is None or y.times is None else x.times[:-1] + y.times
             if pv is not None and n0 is not None and (not pv.touched) and (pv.keys + o == n0):
                 d, shift = (1, shift - 1)
                 j -= 1
+                a.space = ('extra', pv.keys + ' ' + o, n0, both(pv, a))
             elif n is None:
                 continue
             elif o == n:
@@ -208,19 +251,27 @@ class Track:
                 a.final = n
             elif n2 is not None and o == n + n2:
                 d, shift = (1, shift + 1)
+                a.space = ('missed', o, n + ' ' + n2, a.times)
             elif nx is not None and o + nx.keys == n:
                 d, shift = (1, shift - 1)
                 gone.add(q + 1)
+                a.space = ('extra', o + ' ' + nx.keys, n, both(a, nx))
             elif nx is not None and n2 is not None and (o + nx.keys == n + n2) or (pv is not None and n0 is not None and (pv.keys + o == n0 + n)):
                 d = 1
+                if nx is not None and n2 is not None and (o + nx.keys == n + n2):
+                    a.space = ('moved', o + ' ' + nx.keys, n + ' ' + n2, both(a, nx))
+                elif not pv.touched:
+                    a.space = ('moved', pv.keys + ' ' + o, n0 + ' ' + n, both(pv, a))
             elif a.finished:
+                a.word = n
                 d = dist(o, n)
                 kind = kind1(o, n) if d == 1 else None
                 a.final = n
             else:
                 d, _, k = min(((dist(o, n[:k]), abs(k - len(o)), k) for k in range(len(n) + 1)))
                 kind = kind1(o, n[:k]) if d == 1 else None
-                a.final, a.full = (n[:k], len(n))
+                a.final, a.full, a.word = (n[:k], len(n), n)
+            a.place = j
             out.append((a, d, kind, nt[j] if 0 <= j < len(nt) else None))
         return out
 

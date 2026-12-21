@@ -30,7 +30,7 @@ struct ShiftPair {
                 let other = code == Keys.leftShift ? Keys.rightShift : Keys.leftShift
                 bothSince = time
                 gap = max(0, time - (downAt[other] ?? time))
-                leftFirst = other == Keys.leftShift || spaceShift != nil
+                leftFirst = other == Keys.leftShift && spaceShift == nil
                 keyDuring = false
                 noCapital = true
             }
@@ -70,14 +70,13 @@ struct ShiftPair {
 
     var gesture: Bool { bothSince != nil }
 
-    func spaceFor(at time: TimeInterval) -> UInt16? {
-        guard spaceShift == nil, down.count == 1, let held = down.first, clean, let at = downAt[held],
-              time - at + 1e-6 >= holdTime else { return nil }
+    func spaceFor() -> UInt16? {
+        guard spaceShift == nil, down.count == 1, let held = down.first, clean else { return nil }
         return held == Keys.leftShift ? Keys.rightShift : Keys.leftShift
     }
 
-    mutating func spaceDown(at time: TimeInterval) -> UInt16? {
-        guard let other = spaceFor(at: time) else { return nil }
+    mutating func spaceDown() -> UInt16? {
+        guard let other = spaceFor() else { return nil }
         spaceShift = other
         return other
     }

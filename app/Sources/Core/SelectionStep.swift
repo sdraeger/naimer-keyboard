@@ -8,17 +8,19 @@ enum SelectionStep: Equatable {
     case cancel
     case other
 
-    static func of(keyCode: UInt16, character: Character?, modifiers: Modifiers, hasKeys: Bool) -> SelectionStep {
+    static func of(keyCode: UInt16, character: Character?, modifiers: Modifiers, hasKeys: Bool,
+                   hand: Hand? = nil) -> SelectionStep {
         let shortcut = !modifiers.intersection([.command, .control, .option]).isEmpty
         if keyCode == Keys.escape && !shortcut { return .cancel }
         guard !shortcut && !modifiers.contains(.function) else { return .other }
-        if let h = Keys.map.home[keyCode] { return .add(home: h, letter: nil) }
+        let map = HandAlone.map(hand)
+        if let h = map.home[keyCode] { return .add(home: h, letter: nil) }
         switch keyCode {
         case Keys.backspace: return hasKeys ? .back : .other
         case Keys.space, Keys.returnKey, Keys.keypadEnter: return hasKeys ? .pick : .other
         default: break
         }
-        if let c = character, let h = Keys.map.keyOf[c] { return .add(home: h, letter: c) }
+        if let c = character, let h = map.keyOf[c] { return .add(home: h, letter: c) }
         return .other
     }
 

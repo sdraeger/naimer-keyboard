@@ -7,6 +7,8 @@ final class ShiftEdit<Key> {
     private(set) var applied = false
     private(set) var held: [Key] = []
     private(set) var letters: [Int: Character] = [:]
+    private(set) var hands: [Hand?] = []
+    private(set) var asked: [Hand?] = []
     private var openedBy = 0
     private var openedAt: TimeInterval = 0
     private(set) var sequence = false
@@ -89,14 +91,14 @@ final class ShiftEdit<Key> {
 
     func key(_ input: KeyInput, held: Key, isRepeat: Bool, gesture: Bool) -> Bool {
         let step = SelectionStep.of(keyCode: input.keyCode, character: input.character, modifiers: input.modifiers,
-                                    hasKeys: !(selector ?? []).isEmpty)
+                                    hasKeys: !(selector ?? []).isEmpty, hand: input.hand)
         let kind = SelectionStep.endingKind(keyCode: input.keyCode, modifiers: input.modifiers)
         if gesture, case let .add(h, letter) = step, selector != nil || canOpen() {
             if isRepeat { return true }
             if applied || tried { end("next-word", key: kind) }
             if selector == nil { open(by: 2) }
             meant = true
-            add(h, letter, held)
+            add(h, letter, held, input.hand)
             return true
         }
         guard let sel = selector else { return false }
@@ -115,7 +117,7 @@ final class ShiftEdit<Key> {
         if !applied {
             if meant && !gesture {
                 if let m = missedAt, case let .add(h, letter) = step, pair.noCapital, now() - m.time < Self.lateKey {
-                    if !isRepeat { add(h, letter, held) }
+                    if !isRepeat { add(h, letter, held, input.hand) }
                     return true
                 }
                 end("other-key", key: kind)
@@ -124,16 +126,17 @@ final class ShiftEdit<Key> {
             switch step {
             case let .add(h, letter):
                 if isRepeat { return true }
-                if let why = cannot(sel + [h]) {
+                if let why = cannot(sel + [h], hands + [input.hand]) {
                     end(why, typeHeld: true, key: kind, asTap: true)
                     return false
                 }
-                add(h, letter, held)
+                add(h, letter, held, input.hand)
                 return true
             case .back:
                 if !isRepeat {
                     letters[sel.count - 1] = nil
                     selector = Array(sel.dropLast())
+                    hands = Array(hands.dropLast())
                     if !self.held.isEmpty { self.held.removeLast() }
                 }
                 return true
@@ -153,14 +156,17 @@ final class ShiftEdit<Key> {
         return false
     }
 
-    private func add(_ h: Character, _ letter: Character?, _ key: Key) {
+    private func add(_ h: Character, _ letter: Character?, _ key: Key, _ hand: Hand?) {
         let n = selector?.count ?? 0
         if let letter { letters[n] = letter }
         selector = (selector ?? []) + [h]
+        hands.append(hand)
         held.append(key)
     }
 
-    private func cannot(_ keys: [Character]) -> String? {
+    private func cannot(_ keys: [Character], _ by: [Hand?]) -> String? {
+        asked = by
+        defer { asked = [] }
         switch fit(keys) {
         case .fits: return nil
         case .tooLong: return "too-long"
@@ -173,6 +179,7 @@ final class ShiftEdit<Key> {
         sequence = !pair.leftFirst
         selector = []
         letters = [:]
+        hands = []
         held = []
         applied = false
         meant = false
@@ -184,6 +191,8 @@ final class ShiftEdit<Key> {
     }
 
     private func tap(_ sel: [Character]) {
+        asked = hands
+        defer { asked = [] }
         let p = pick(sel, letters, !applied)
         missed = p == .none
         tried = p != .changed
@@ -204,6 +213,7 @@ final class ShiftEdit<Key> {
              ("ms", (now() - openedAt) * 1000), ("as_tap", tapNow ? 1 : 0)])
         selector = nil
         letters = [:]
+        hands = []
         held = []
         applied = false
         meant = false
@@ -235,6 +245,7 @@ final class ShiftEdit<Key> {
         pair.reset()
         selector = nil
         letters = [:]
+        hands = []
         held = []
         applied = false
         meant = false

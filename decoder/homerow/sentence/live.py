@@ -11,20 +11,24 @@ from homerow.keymap import HOME_KEYS
 from homerow.sentence import rows as R, search as SD, words as W
 from homerow.sentence.model import Cache, Front, Mixer, first_token, look
 WAITING = None
+KEEP_SCORES = False
 
 class State:
-    __slots__ = ('pool', 'cache', 'LP', 'tails', 'result', 'disp', 'steps', 'rows', 'voc', 'closed', 'own', 'on', 'after')
+    __slots__ = ('pool', 'cache', 'LP', 'tails', 'result', 'disp', 'steps', 'rows', 'voc', 'closed', 'own', 'on', 'after', 'spaced', 'other')
 
     def __init__(self, pool, cache, LP, tails, result=None, disp=None, steps=0, rows=0, voc=None, closed=None, own=None):
         self.pool, self.cache, self.LP, self.tails, self.result = (pool, cache, LP, tails, result)
         self.disp, self.steps, self.rows, self.voc, self.closed = (disp, steps, rows, voc, closed)
-        self.own, self.on, self.after = (own, None, None)
+        self.own, self.on, self.after, self.spaced, self.other = (own, None, None, False, None)
 
 def _copy(h):
-    return SD.Hyp(h.b, h.text, h.lang, h.keys, h.row, h.path, h.cols, h.word, h.node, h.end, h.ub)
+    return SD.Hyp(h.b, h.text, h.lang, h.keys, h.row, h.path, h.cols, h.word, h.node, h.end, h.ub, h.at, h.ws)
 
 def _key(words):
     return tuple(((sep, bytes(k)) for sep, k in words))
+
+def _marked(key):
+    return tuple(((sep, k, 'marks') if any((99 <= t <= 102 for t in k)) else (sep, k) for sep, k in key))
 
 class Job:
     __slots__ = ('key', 'words', 'at', 'gen', '__weakref__')
@@ -179,7 +183,17 @@ class Live(SD.Search):
     AGAINST = 0.0
     _seps = None
     _inword = None
+    back = None
+    FREE = 3
+    _turn = None
+    _want = None
+    _line = None
+    _at_space = None
+    _disp_from = None
+    offered = None
     _seen = None
+    _owed = None
+    _cut = False
 
     def __init__(self, w, tok, memory=None, beam=4, inner=16, delta=8.0, rate=0.01, keep=32, end=2.0, lam=1.0, rho=0.8, same=1, slip=None, few=4, retry=16.0, limit=None, cut=SD.INF, apart=False):
         SD.Search.__init__(self, tok, w.W['model.embed_tokens.weight'].shape[0], lam=lam, beam=beam, inner=inner, rho=rho, delta=float(delta), same=same, slip=dict(slip) if slip is not None else dict(SD.SLIP, rate=rate), side=1, settle=6, joined=False, few=few, retry=retry, cut=cut, apart=apart)
@@ -193,6 +207,7 @@ class Live(SD.Search):
         self.END, self.keep, self.limit = (float(end), keep, limit)
         self.pause_sent = 1.0
         self.fr = Front(w)
+        self._read_again = {}
         self.states, self.root, self.uid, self.shown, self.typed = (collections.OrderedDict(), None, 0, '', [])
         self.reads = self.short = 0
         self.job, self._exact, self.xsteps, self.xrows = (None, False, 0, 0)
@@ -207,6 +222,7 @@ class Live(SD.Search):
         self._post_full, self._was = (False, None)
         self.space = False
         self._wc, self._share = ({}, None)
+        self.union = None
         self._idx = []
         for s in (0, 1):
             d = {c: v for c, v in self.T.by[s].items() if not (s == 0 and c[:1] == bytes([SP]))}
@@ -219,6 +235,8 @@ class Live(SD.Search):
             self.seen = W.words_in(self.tok.decode(list(ids)))
         self.root, self.states, self.job, self.other = (None, collections.OrderedDict(), None, None)
         self.typed, self.shown, self._steps, self._next = ([], '', None, None)
+        self._turn, self._line, self._at_space, self._disp_from, self.offered = (None, None, None, None, None)
+        self._read_again.clear()
 
     def use_front(self, F):
         self.fr = F
@@ -226,22 +244,24 @@ class Live(SD.Search):
             self.seen = W.words_in(self.tok.decode(list(F.ids)))
         self.root, self.states, self.job, self.other = (None, collections.OrderedDict(), None, None)
         self.typed, self.shown, self._steps, self._next = ([], '', None, None)
+        self._turn, self._line, self._at_space, self._disp_from, self.offered = (None, None, None, None, None)
+        self._read_again.clear()
 
     def beside(self, F, codes):
         O = self.other
         if O is None or O.fr is not F:
             O = self.other = Beside(F, W.words_in(self.tok.decode(list(F.ids))) if self.words is not None else self.seen)
         O.swap(self)
-        self._idling = True
+        self._idling, want = (True, self._want)
         try:
             self._plan([w for w in words_of_keys(codes)[:-1] if w != ('', [])])
             return self._job_step()
         finally:
-            self._idling = False
+            self._idling, self._want = (False, want)
             O.swap(self)
 
     def move(self, F, codes, fits=None):
-        O, key = (self.other, _key([w for w in words_of_keys(codes)[:-1] if w != ('', [])]))
+        O, key = (self.other, self._k([w for w in words_of_keys(codes)[:-1] if w != ('', [])]))
         if O is None or O.fr is not F or (key and key not in O.states):
             return False
         if fits is not None:
@@ -254,7 +274,8 @@ class Live(SD.Search):
                 self.other = None
                 return None
         O.swap(self)
-        self.other, self._steps, self._next = (None, None, None)
+        self.other, self._steps, self._next, self._turn = (None, None, None, None)
+        self._read_again.clear()
         return True
 
     def bar(self, address):
@@ -283,8 +304,12 @@ class Live(SD.Search):
     def look(self, LP, flats, xs=False):
         return look(self, LP, flats, xs)
 
+    def _k(self, words):
+        k = _key(words)
+        return k if getattr(self, 'hk', None) is None else _marked(k)
+
     def _list(self, S0, i, sep):
-        return self.sites if self.address and i == 0 and (not sep) and (S0 is self.root) else None
+        return self.sites if self.address and i == 0 and (not sep) and (S0 is self.root) and (getattr(self, 'hk', None) is None) else None
 
     def _listed(self, W, S0, keys, i, finished=True):
         out, z = ([], math.log(W.share / (1 - W.share)))
@@ -369,8 +394,20 @@ class Live(SD.Search):
             except StopIteration as e:
                 return e.value
 
-    def _reading(self, S0, words, i):
+    def _held(self, q, fl, hold):
+        text, at = hold
+        ok, fin = (np.zeros(len(fl[1]), bool), fl[2].copy())
+        for a, (h, *_) in enumerate(q):
+            t = at.get(len(h.text) - len(text))
+            if t is not None:
+                ok |= (fl[5] == a) & (fl[1] == t)
+                if len(h.text) + len(self.T.S[t]) != len(text) + at[None]:
+                    fin[fl[5] == a] = -math.inf
+        return [x[ok] for x in (fl[0], fl[1], fin, *fl[3:])]
+
+    def _reading(self, S0, words, i, hold=None):
         S0, mine = (self._onward(S0, words[i][0]), None)
+        seen = {} if self.back is not None and hold is None else None
         L = SD.Line(words[:i + 1], 0, self, taus=self.taus)
         pool = [_copy(h) for h in S0.pool]
         if i == 0:
@@ -393,12 +430,21 @@ class Live(SD.Search):
                 if L.rare():
                     yield from self.rare(words[i][1], *L.ctx(i))
                 q = L.ask()
-                (fin, unf), = self.look(LP, [L.rows(q)])
+                fl = L.rows(q)
+                if hold is not None and q[0][3] != 3:
+                    fl = self._held(q, fl, hold)
+                (fin, unf), = self.look(LP, [fl])
                 if q[0][3] == 3:
                     result = sorted(((v, q[k][0].text, q[k][0].lang + x, q[k][0].keys) for v, k, t, x, j in fin), reverse=True)
                     read = True
                     break
                 L.active = []
+                if seen is not None:
+                    for v, k, t, x, j in fin:
+                        h, w = q[k][:2]
+                        z = (h.text + self.T.S[t])[h.at if h.word is not None else len(h.text):].lstrip(' \n')
+                        if z not in seen or v > seen[z][0]:
+                            seen[z] = (v, float(w.fin[j]))
                 was = {(k, t, j): x for v, k, t, x, j in fin} if marks is not None else None
                 if self.words is not None and fin:
                     fin = self.counted(q, fin, self._known, self._part())
@@ -475,7 +521,84 @@ class Live(SD.Search):
             h.row = to[h.row]
         self.settle(cache, [L])
         mx.eval(LP, cache.pk, cache.pv, cache.k, cache.v, cache.mask, *(voc[1:] if voc is not None else ()), *(y for _, y in marks or ()))
-        return State(pool, cache, LP, tails, result, None, steps, rows, voc, None if marks is None else self._closed(result, marks), mine)
+        S = State(pool, cache, LP, tails, result, None, steps, rows, voc, None if marks is None else self._closed(result, marks), mine)
+        tau = L.taus[i] if L.taus and i < len(L.taus) else None
+        S.spaced = tau is not None and len(tau) == len(words[i][1]) + 1
+        if seen:
+            best = sorted(((v, z, c) for z, (v, c) in seen.items()), reverse=True)[:self.back.EACH + 1]
+            S.other = {z: (c, best[0][0] - v) for v, z, c in best if best[0][0] - v < self.delta}
+        return S
+
+    def _again(self, key, words, sep, j, x):
+        B, n, old, kept = (self.back, len(key), self.states.get(key), self._read_again)
+        S = self.states.get(key[:j]) if j else self._root()
+        ws = self.pick(old, sep).ws if old is not None else None
+        if S is None or ws is None or len(ws) != n:
+            return
+        head = ''.join((s + w for (s, _), w in zip(words[:j], ws[:j])))
+        pool = [h for h in S.pool if h.text == head][:1]
+        if not pool:
+            return
+        new = []
+        S = State([_copy(h) for h in pool], S.cache, S.LP, S.tails, voc=S.voc)
+        for i in range(j, n):
+            hold = None
+            if i == j or i < n - self.FREE:
+                at, ids = ({}, B.ids(words[i][0], x if i == j else ws[i]))
+                m = 0
+                for t in ids:
+                    at[m] = t
+                    m += len(self.T.S[t])
+                at[None] = m
+                hold = (S.pool[0].text, at)
+            k = (key[:i + 1], j, x, ws[:i + 1])
+            if k in kept:
+                S = kept[k]
+            else:
+                S = (yield from self._reading(S, words, i, hold))
+                if not S.pool or S.pool[0].ws is None:
+                    return
+                if hold is not None:
+                    o = self.states.get(key[:i + 1])
+                    S.other = o.other if o is not None else None
+                if i < n - 1:
+                    kept[k] = S
+            new.append(S)
+        val = lambda s: max((h.b + e for h, e in zip(s.pool, self.word_end(s, sep))))
+        if self.states.get(key) is not old or val(S) <= val(old):
+            return
+        for k in [k for k in self.states if len(k) > n and k[:n] == key]:
+            del self.states[k]
+        for i, s in zip(range(j, n), new):
+            self._keep(key[:i + 1], s)
+        self.job = self._steps = self._next = None
+        kept.clear()
+        B.turns += 1
+        if self._want is not None:
+            self._plan(self._want)
+
+    def _look_back(self):
+        B, L = (self.back, self._line)
+        if B is None or L is None:
+            return False
+        if self._turn is not None:
+            try:
+                next(self._turn[1])
+            except StopIteration:
+                self._turn = None
+            return True
+        key, words, sep, pinned, over = L
+        S = self.states.get(key)
+        if S is None:
+            return False
+        B.want(S, key, self.pick(S, sep), pinned, over)
+        if B.step():
+            return True
+        f = B.found()
+        if f is None:
+            return False
+        self._turn = (key, self._again(key, words, sep, *f))
+        return True
 
     def _marks(self, q, own, was, LP, out):
         n, got = ({id(a): k for k, a in enumerate(q)}, [])
@@ -517,7 +640,9 @@ class Live(SD.Search):
             ce, nxt = ([kept.R0 - r for r in range(kept.R0)], [])
         start, inside, wpart = ({id(h) for h in pool}, [], {})
         was = self._was
-        self._post_full = self.show_post == 2 or (self.show_post == 1 and (any(((SD.STAND_M if SD.MARKS else SD.STAND)[y] or y < R.KEY0 for y in c[1:])) or (was is not None and was[1] and (len(c) > len(was[0])) and c.startswith(was[0]))))
+        hk = getattr(self, 'hk', None)
+        stand = (SD.STAND_M if SD.MARKS else SD.STAND) if hk is None else hk.stand()
+        self._post_full = self.show_post == 2 or (self.show_post == 1 and (any((stand[y] or (y < R.KEY0 and (not (hk is not None and hk.hand_of(y)))) for y in c[1:])) or (was is not None and was[1] and (len(c) > len(was[0])) and c.startswith(was[0]))))
         self._exact = 'slips' if self._post_full else True
         try:
             for h, ids in self._listed(list_, S0, keys, i, False) if list_ is not None else ():
@@ -603,7 +728,10 @@ class Live(SD.Search):
             mx.eval(flat)
         top = self._display_pick(jobs, flat, self._letters(list_, c) if list_ is not None else {})
         if self.show_post == 1:
-            self._was = (c, top is not None and SD.code_of(top) != c)
+            if hk is not None and hk.owns(c):
+                self._was = (c, top is not None and (not hk.same_keys(top, c)))
+            else:
+                self._was = (c, top is not None and SD.code_of(top) != c)
         return top
 
     def _ahead(self, W, kept, c):
@@ -672,6 +800,9 @@ class Live(SD.Search):
         return [math.log(max(1e-12, 1.0 - q + (self.pause_sent - 1.0) * p)) for q, p in zip(self._goes_on(S, hs), self._ends(S, hs))]
 
     def _ways(self, s, c):
+        hk = getattr(self, 'hk', None)
+        if hk is not None and hk.owns(c):
+            return hk.ways(self, s, c)
         r = self._wc.get((s, c))
         if r is None:
             if len(self._wc) > 20000:
@@ -844,7 +975,11 @@ class Live(SD.Search):
     def paused(self):
         d = self._disp
         if d is None:
-            return ''
+            if self._owed is None:
+                return ''
+            d = self._owe()
+            if d is None:
+                return None if self._owed is not None else ''
         key, lead, disp, ref, going, seen = d if len(d) > 5 else d + (None,)
         S1 = self.states.get(key)
         if S1 is None:
@@ -873,7 +1008,72 @@ class Live(SD.Search):
                 g = goes.get(w, 0.0)
                 val[w] = val.get(w, 0.0) + g + max(0.0, mass.get(w, 0.0) - g) * (best[w][1] if w in best else 1.0)
         top = max(((v, w) for w, v in val.items() if w != disp and w in can), default=None, key=lambda x: x[0])
-        return top[1] if top is not None and top[0] > val[disp] else ''
+        if top is not None and top[0] > val[disp]:
+            return top[1]
+        return disp if self._cut and disp != self._last_shown() else ''
+
+    def _last_shown(self):
+        t = self.shown
+        return t[max(t.rfind(' '), t.rfind('\n')) + 1:]
+
+    def _owe(self):
+        o = self._owed
+        if o is None or self.job is not None or self._turn is not None:
+            return None
+        key, want, sep, nd = o
+        done = want[:nd]
+        S0 = self._onward(self.state(done), sep)
+        text = self.pick(S0, sep).text
+        self._going, self._seen = (0.0, None)
+        disp = self._shown(S0, want, nd)
+        self._owed = None
+        if disp is None:
+            return None
+        self._disp = (key, text + (sep if text or sep == '\n' else ''), disp, S0.pool[0].b, self._going, self._seen)
+        self._disp_from, self._cut = (S0, True)
+        return self._disp
+
+    def paused_line(self):
+        B, L = (self.back, self._line)
+        if B is None or L is None or L[4] or (self._disp is None and self._owed is None):
+            return []
+        key, want = (L[0], L[1])
+        if self.job is not None or self._turn is not None or key not in self.states or B.busy(self.states[key]):
+            return None
+        if self._disp is None and self._owe() is None:
+            return None if self._owed is not None else []
+        sep = want[-1][0]
+        S0 = self._onward(self.state(want[:-1]), sep)
+        if S0 is not self._disp_from:
+            text = self.pick(S0, sep).text
+            self._going, self._seen = (0.0, None)
+            disp = self._shown(S0, want, len(want) - 1)
+            if disp is None:
+                return []
+            self._disp = (key, text + (sep if text or sep == '\n' else ''), disp, S0.pool[0].b, self._going, self._seen)
+            self._disp_from = S0
+        _, _, disp, ref, going, seen = self._disp
+        hs = [h for h in self.states[key].pool if h.ws and len(h.ws) == len(want) and (' ' not in h.ws[-1])]
+        if not hs or seen is None:
+            return []
+        S1, val, best, done = (self.states[key], {}, {}, 0.0)
+        for h, p, q in zip(hs, self._ends(S1, hs), self._goes_on(S1, hs)):
+            w, v = (h.ws[-1], math.exp(h.b - ref) * (1.0 - q + (self.pause_sent - 1.0) * p))
+            val[w] = val.get(w, 0.0) + v
+            if w not in best or v > best[w][0]:
+                best[w] = (v, h, q)
+        done = val.get(disp, 0.0)
+        mass, goes = seen
+        for w in {disp, *val}:
+            g = goes.get(w, 0.0)
+            val[w] = val.get(w, 0.0) + g + max(0.0, mass.get(w, 0.0) - g) * (best[w][2] if w in best else 1.0)
+        w = max(val, key=val.get)
+        if w not in best or (w == disp and 2 * done < val[disp]):
+            if self._cut:
+                ws = self.pick(S0, sep).ws
+                return list(ws) + [disp] if ws is not None and len(ws) == len(want) - 1 else []
+            return []
+        return list(best[w][1].ws)
 
     def _goes_on(self, S, hs):
         if self._inword is None:
@@ -894,13 +1094,20 @@ class Live(SD.Search):
         done, (sep, cur) = ([w for w in ws[:-1] if w != ('', [])], ws[-1])
         if cur:
             S = self.state(done + [(sep, cur)])
-            out = [(h.text, h.b + e) for h, e in zip(S.pool, self.word_end(S, ''))]
+            ends = self.word_end(S, '')
+            out = [(h.text, h.b + e) for h, e in zip(S.pool, ends)]
+            if KEEP_SCORES:
+                self.scored_lines = list(zip(S.pool, ends))
         elif done:
             S = self._onward(self.state(done), sep)
             a = self.after(S, sep) if self.space and sep in (' ', '\n') and (len(S.pool) > 1) else None
             out = [(h.text + sep, h.b + (self.lam * float(a[h.row]) if a is not None else 0.0)) for h in S.pool]
+            if KEEP_SCORES:
+                self.scored_lines = [(h, self.lam * float(a[h.row]) if a is not None else 0.0) for h in S.pool]
         else:
             out = []
+            if KEEP_SCORES:
+                self.scored_lines = []
         return sorted(out, key=lambda x: -x[1])
 
     def set_against(self, spans, codes):
@@ -926,6 +1133,7 @@ class Live(SD.Search):
         for key in [key for key in self.states if len(key) > k]:
             del self.states[key]
         self.job, self.other, self._steps, self._next, self._disp = (None, None, None, None, None)
+        self._disp_from = None
         self.against = new
 
     def _charged(self, S, texts):
@@ -945,6 +1153,38 @@ class Live(SD.Search):
         if S.result:
             S.result = sorted(((v - self.AGAINST if last(t) in texts else v, t, lang, k) for v, t, lang, k in S.result), reverse=True)
 
+    def _spaced(self, S, words):
+        i = len(words) - 1
+        tau = self.taus[i] if i >= 0 and self.taus and (i < len(self.taus)) else None
+        if S.spaced or tau is None or len(tau) != len(words[i][1]) + 1 or (getattr(self, 'hk', None) is not None):
+            return S
+        S.spaced = True
+        if tau[-1] is None or not S.pool:
+            return S
+        it = bytes(words[i][1])
+        last = lambda t: SD.code_of(t[max(t.rfind(' '), t.rfind('\n')) + 1:])
+        at = {h.text: last(h.text) for h in S.pool}
+        if all((c == it for c in at.values())):
+            return S
+        pre = SD.Line(words, 0, self).ctx(i)[0]
+        a, b = (dict(SD.readings(it, self.slip, pre=pre, tau=t)) for t in (tau[:-1], tau))
+        by = {t: b[c] - a[c] for t, c in at.items() if c in a and c in b and (b[c] != a[c])}
+        if not by:
+            return S
+        pool = []
+        for h in S.pool:
+            if h.text in by:
+                h = _copy(h)
+                h.b, h.keys = (h.b + by[h.text], h.keys + by[h.text])
+            pool.append(h)
+        pool.sort(key=lambda h: -h.b)
+        S.pool = pool
+        if S.own is not None:
+            S.own = {t: v + by.get(t, 0.0) for t, v in S.own.items()}
+        if S.result:
+            S.result = sorted(((v + by.get(t, 0.0), t, lang, k + by.get(t, 0.0)) for v, t, lang, k in S.result), reverse=True)
+        return S
+
     def _keep(self, key, S):
         if self.against:
             texts = self.against.get(len(key) - 1)
@@ -956,7 +1196,7 @@ class Live(SD.Search):
             self.states.popitem(last=False)
 
     def state(self, words, until=None):
-        key = _key(words)
+        key = self._k(words)
         self.short = 0
         if not key:
             return self._root()
@@ -1043,6 +1283,8 @@ class Live(SD.Search):
             self._idling = False
 
     def _idle(self):
+        if self._turn is not None:
+            return self._look_back()
         nx, self._next = (self._next, None)
         while nx is not None and nx[0] is self._steps and nx[0].fits():
             kept, pairs, ahead = nx
@@ -1057,7 +1299,7 @@ class Live(SD.Search):
                 self._next = nx
                 self._launch(kept.LP, *kept.arrays(), *kept.cache.k, *kept.cache.v)
                 return True
-        return self._job_step()
+        return self._job_step() or self._look_back()
 
     def _job_step(self):
         J = self.job
@@ -1074,7 +1316,8 @@ class Live(SD.Search):
         return True
 
     def _plan(self, want):
-        key = _key(want)
+        key = self._k(want)
+        self._want = want
         J = self.job
         if J is not None and J.at is not None and (key[:len(J.at)] == J.at):
             J.key, J.words = (key, want)
@@ -1092,28 +1335,59 @@ class Live(SD.Search):
         sep, cur = ws[-1]
         want = done + [(sep, cur)] if cur else done
         J = self.job
-        if J is not None and (not (J.at is not None and _key(want)[:len(J.at)] == J.at)):
+        if J is not None and (not (J.at is not None and self._k(want)[:len(J.at)] == J.at)):
             self.job = None
-        S0 = self._onward(self.state(done, until), sep)
+        S0 = self.state(done, until)
+        if done and (not self.short) and (self.taus is not None):
+            S0 = self._spaced(S0, done)
+        S0 = self._onward(S0, sep)
         text = self.pick(S0, done[len(done) - self.short][0] if self.short else sep).text
-        self._disp = None
+        before = self._before(done, sep, text) if self.back is not None else text
+        self._disp = self._disp_from = None
+        self._owed, self._cut = (None, False)
         if self.short:
-            text = self._rest(text, ws, len(done) - self.short)
+            text = self._rest(text, ws, len(done) - self.short) if self._at_space is None else self._rest(before, ws, len(done))
+            if cur:
+                self._owed = (self._k(want), want, sep, len(done))
         elif cur:
             self._going, self._seen = (0.0, None)
             disp = self._shown(S0, want, len(done))
             if disp is not None:
-                text = text + (sep if text or sep == '\n' else '')
-                self._disp = (_key(want), text, disp, S0.pool[0].b, self._going, self._seen)
-                text += disp
+                text, gap = (text + (sep if text or sep == '\n' else ''), sep if before or sep == '\n' else '')
+                self._disp = (self._k(want), text, disp, S0.pool[0].b, self._going, self._seen)
+                self._disp_from = S0
+                text = before + gap + disp
             else:
                 S1 = self.state(want, until)
-                text = self._rest(text, ws, len(done)) if self.short else S1.pool[0].text
+                if self.short:
+                    text = self._rest(text, ws, len(done))
+                elif self.back is None or not done:
+                    text = S1.pool[0].text
+                else:
+                    lead = before + sep if before or sep == '\n' else ''
+                    h = next((h for h in S1.pool if h.text.startswith(lead) and len(h.text) > len(lead)), None)
+                    text = h.text if h is not None else lead + (S1.pool[0].ws or S1.pool[0].text.split(' '))[-1]
         elif sep and (done or sep == '\n'):
-            text += sep
+            text = before + sep
         self.typed, self.shown = (list(codes), text)
         self._plan(want)
+        if self.back is not None:
+            self._line = (self._k(want), want, sep if not cur and sep else ' ', len(self.pinned_words()), not cur) if len(want) > 1 and (not self.short or self._owed is not None) else None
+            if self._turn is not None and (self._line is None or self._line[0][:len(self._turn[0])] != self._turn[0]):
+                self._turn = None
         return text
+
+    def _before(self, done, sep, text):
+        k = (self._k(done), sep)
+        if done and self._at_space is not None and (self._at_space[0] == k):
+            return self._at_space[1]
+        self._at_space = None if not done or self.short else (k, text)
+        if not done:
+            self._read_again.clear()
+        return text
+
+    def pinned_words(self):
+        return getattr(self, 'pinned', '').split()
 
     def _rest(self, text, ws, n):
         lead = 1 if ws[0] == ('', []) and len(ws) > 1 else 0
@@ -1129,7 +1403,7 @@ class Live(SD.Search):
                     text += sep
                 continue
             o = old[k] if k < len(old) else None
-            word = o[1][1] if o is not None and o[0] == (sep, keys) and (o[1][0] == sep) else letters(keys)
+            word = o[1][1] if o is not None and o[0] == (sep, keys) and (o[1][0] == sep) else letters(keys) if getattr(self, 'hk', None) is None else self.hk.letters(keys)
             text += ((sep if text or sep == '\n' else '') if last else sep) + word
         return text
 
@@ -1142,7 +1416,7 @@ class Live(SD.Search):
 
     def enter(self, learn=True):
         text = self.shown
-        self.job, self._next, self._steps, self.other = (None, None, None, None)
+        self.job, self._next, self._steps, self.other, self._disp_from = (None, None, None, None, None)
         if learn:
             ids = self.tok.encode(text + '\n', add_special_tokens=False).ids
             if self.mem is not None:

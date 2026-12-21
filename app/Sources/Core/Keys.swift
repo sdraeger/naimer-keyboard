@@ -16,6 +16,8 @@ struct KeyInput {
     var keyCode: UInt16
     var modifiers: Modifiers = []
     var character: Character?
+    var hand: Hand? = nil
+    var run: Int? = nil
 }
 
 enum Keys {
@@ -26,6 +28,16 @@ enum Keys {
     static let leftShiftBit: UInt64 = 0x2
     static let rightShiftBit: UInt64 = 0x4
     static let returnKey: UInt16 = 36
+    static let tab: UInt16 = 48
+    static let tilde: UInt16 = 50
+    static func leftAlone(_ code: UInt16, shortcut: Bool) -> UInt16? {
+        if shortcut { return nil }
+        switch code {
+        case tab: return returnKey
+        case tilde: return tab
+        default: return nil
+        }
+    }
     static let escape: UInt16 = 53
     static let keypadEnter: UInt16 = 76
     static let space: UInt16 = 49
@@ -152,13 +164,16 @@ struct KeyMap: Equatable {
     var columns: [Character: String]
     var keyOf: [Character: Character]
     var candidates: [Character: Set<Character>]
+    var unshifted: [Character: String]
+    var marksUnshifted: Set<Character>
     var shiftedColumns: [Character: String]
     var capsColumns: [Character: String]
     var capitalSets: Set<String>
     var own: [Character: Character]
 
     static let ten = KeyMap(hand: nil, home: Keys.home, homeKeys: Keys.homeKeys, columns: Keys.columns, keyOf: Keys.keyOf,
-                            candidates: Keys.candidates, shiftedColumns: Keys.shiftedColumns, capsColumns: Keys.capsColumns,
+                            candidates: Keys.candidates, unshifted: Keys.columns, marksUnshifted: [],
+                            shiftedColumns: Keys.shiftedColumns, capsColumns: Keys.capsColumns,
                             capitalSets: Keys.capitalSets, own: [:])
 
     static let grids: [String: [String]] = [
@@ -186,7 +201,7 @@ struct KeyMap: Equatable {
         } else if let hand {
             for r in 0..<3 {
                 for j in hand == .left ? 0..<5 : 5..<10 {
-                    columns[names[r][j]] = String([rows[r][j], rows[r][9 - j]])
+                    columns[names[r][j]] = String([rows[r][j], rows[r][9 - j]]) + (hand == .left && r == 1 && j == 0 ? "'" : "")
                     home[codes[r][j]] = names[r][j]
                     own[names[r][j]] = rows[r][j]
                 }
@@ -218,20 +233,31 @@ extension KeyMap {
         for (s, base) in Keys.shifted { keyOf[s] = keyOf[base] }
         var candidates: [Character: Set<Character>] = [:]
         for (c, key) in keyOf { candidates[key, default: []].insert(c) }
-        var shifted: [Character: String] = [:], caps: [Character: String] = [:]
+        let one = hand == .left || hand == .right
+        var shifted: [Character: String] = [:], caps: [Character: String] = [:], unshifted = columns
         for (key, chars) in columns {
             let k = own[key] ?? key
-            var s = String(Keys.shift(k)), l = String(k.isLetter ? Keys.shift(k) : k)
+            var s = one && !k.isLetter ? "" : String(Keys.shift(k)), l = String(k.isLetter ? Keys.shift(k) : k)
             for c in chars where c != k {
-                s.append(Keys.shift(c))
+                if !one || c.isLetter { s.append(Keys.shift(c)) }
                 l.append(c.isLetter ? Keys.shift(c) : c)
+            }
+            if one {
+                let other = String(chars.filter { !$0.isLetter }.map(Keys.shift))
+                unshifted[key] = chars + other
+                l += other
             }
             shifted[key] = s
             caps[key] = l
         }
         self.init(hand: hand, home: home, homeKeys: Set(home.values), columns: columns, keyOf: keyOf, candidates: candidates,
+                  unshifted: unshifted, marksUnshifted: one ? Set(Keys.shifted.keys.filter { keyOf[$0] != nil }) : [],
                   shiftedColumns: shifted, capsColumns: caps, capitalSets: Set(shifted.values).union(caps.values),
                   own: hand == nil ? [:] : own)
+    }
+
+    func sent(_ a: String, for key: Character) -> String {
+        marksUnshifted.isEmpty || a != capsColumns[key] ? a : a.filter { !marksUnshifted.contains($0) }
     }
 }
 

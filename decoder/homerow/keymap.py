@@ -38,9 +38,10 @@ for _shifted, _base in SHIFTED.items():
 CANDIDATES = {k: '' for k in HOME_KEYS}
 for _c, _key in KEY_OF.items():
     CANDIDATES[_key] += _c
+HAND_ROWS = 'all'
 if HAND:
     from homerow import hands as _hands
-    _t = _hands.tables(_hands.hand_columns(LAYOUT, HAND, 'all'))
+    _t = _hands.map_tables(LAYOUT, HAND, HAND_ROWS)
     COLUMNS, SHIFTED, HOME_KEYS, KEY_OF, CANDIDATES = (_t[k] for k in ('COLUMNS', 'SHIFTED', 'HOME_KEYS', 'KEY_OF', 'CANDIDATES'))
     os.environ.update(_hands.HAND_ENV)
 

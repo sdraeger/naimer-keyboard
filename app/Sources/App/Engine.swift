@@ -8,6 +8,7 @@ final class Engine {
     var onDecoderFailed: (() -> Void)?
     var onModel: ((Bool) -> Void)?
     var onTrustLost: (() -> Void)?
+    var onHandOff: (() -> Void)?
     var modelUp: Bool { decoder.isReady }
     var handState: String { decoder.handState?.rawValue ?? "" }
     private let typist: Typist
@@ -15,7 +16,14 @@ final class Engine {
     private let watch = FieldWatch()
     private var field = SuggestingField()
     private var nextByShiftsOn = true
-    private let edit = ShiftEdit<TapKey>()
+    private let edit = ShiftEdit<HeldKey>()
+    struct HeldKey { let key: TapKey; let hand: Hand? }
+    private var alone = HandAlone()
+    private var recognised: Hand?
+    private var markAt: (at: TimeInterval, place: FrontGate.Front)?
+    private var markBefore: (at: TimeInterval, place: FrontGate.Front)?
+    private var handCountsKept: HandOdds.Counts?
+    private static let keptCounts = UserDefaults(suiteName: "com.jacknaimer.naimer-keyboard.counts")
     private var lastGesture: (bin: String, kind: String)?
     private var lastPinAt: TimeInterval?
     private var selectReachLong = 400
@@ -153,6 +161,7 @@ final class Engine {
     private var holdTimer: DispatchWorkItem?
     private let holdOn: Bool
     static let holdDefaultMs: Double = 200
+    static let pauseHoldDefaultMs: Double = 100
     private let holdTimes = HoldTimes(every: 200)
     private var longPresses = LongPresses()
 
@@ -196,14 +205,21 @@ final class Engine {
         s.learn = d.object(forKey: "learnEvents") == nil || d.bool(forKey: "learnEvents")
         s.slips = d.bool(forKey: "slips")
         s.wordDeleteByField = d.bool(forKey: "wordDeleteByField")
+        s.pauseLine = d.object(forKey: "pauseLine") == nil || d.bool(forKey: "pauseLine")
         s.exactShift = d.object(forKey: "exactShift") == nil || d.bool(forKey: "exactShift")
         resyncOn = d.object(forKey: "panelResync") == nil || d.bool(forKey: "panelResync")
         let fd = d.double(forKey: "finalDeadlineMs")
         if fd > 0 { s.finalDeadline = fd / 1000 }
+        s.pauseHold = (d.object(forKey: "pauseHoldMs") == nil ? Engine.pauseHoldDefaultMs : min(max(d.double(forKey: "pauseHoldMs"), 0), 1000)) / 1000
         typist = Typist(decoder: decoder, settings: s)
         decoder.onEvent = { [weak self] name, fields in
             Log.event(name, fields)
-            if "\(name)" == "decoder-died" { DispatchQueue.main.async { self?.onModel?(false) } }
+            if "\(name)" == "decoder-died" {
+                DispatchQueue.main.async {
+                    self?.onModel?(false)
+                    self?.aloneDecoder()
+                }
+            }
         }
         decoder.hosts = { [weak self] in self?.hosts }
         typist.holding = { [weak self] in
@@ -213,6 +229,7 @@ final class Engine {
         decoder.onNotReady = { [weak self] in self?.onDecoderFailed?() }
         decoder.onReady = { [weak self] in
             self?.onModel?(true)
+            self?.aloneDecoder()
             self?.typist.decoderReady()
             self?.aboveSent = false
             if self?.readAboveOn == true { self?.focus.refresh(after: 0, again: true) }
@@ -328,6 +345,10 @@ final class Engine {
         }
         typist.onCorrection = { [weak self] d, t in
             guard let self, let tap = self.tap else { return false }
+            guard tap.isRunning else {
+                self.count("change-dropped-tap-off")
+                return false
+            }
             guard self.authReason() == nil else {
                 self.count("change-dropped-auth")
                 return false
@@ -341,7 +362,7 @@ final class Engine {
         }
         typist.keepLine = { [weak self] in self.map { $0.linePrivacy.kept($0.focus.windowOrdinary) } ?? false }
         typist.mayCorrect = { [weak self] in
-            guard let self, self.tap != nil, self.authReason() == nil else { return false }
+            guard let self, self.tap?.isRunning == true, self.authReason() == nil else { return false }
             return self.frontGate.changeAllowed(self.frontNow())
         }
         typist.onLatePick = { [weak self] earlier in
@@ -409,6 +430,7 @@ final class Engine {
                        },
                        onBreak: { [weak self] reason in self?.breakRun(reason) })
         t.onKeyUp = { [weak self] code, time in self?.keyUp(code, at: time) }
+        t.remap = { [weak self] code, flags in self?.leftKey(code, flags) }
         CFPreferencesAppSynchronize(kCFPreferencesCurrentApplication)
         let nk = UserDefaults.standard.string(forKey: "nextKey") ?? "shifts"
         nextByShiftsOn = nk != "forward-delete"
@@ -426,6 +448,13 @@ final class Engine {
         holds.reset()
         guard t.start() else { return false }
         tap = t
+        let ah = UserDefaults.standard
+        alone.odds.on = ah.object(forKey: "autoHand") == nil || ah.bool(forKey: "autoHand")
+        if alone.odds.on && handCountsKept == nil {
+            alone.odds.counts = HandOdds.Counts(kept: Self.keptCounts?.array(forKey: "autoHand") as? [Int]) ?? .start
+            handCountsKept = alone.odds.counts
+        }
+        aloneEvent(alone.homeRow(on: true))
         activity = ProcessInfo.processInfo.beginActivity(options: .userInitiatedAllowingIdleSystemSleep,
                                                          reason: "Naimer Keyboard is on: every key typed goes through it")
         norman = Layout.layoutSelected()
@@ -513,13 +542,15 @@ final class Engine {
     func stop() {
         passwordLine = false
         passwordLines.dropped()
+        aloneEvent(alone.homeRow(on: false))
+        markAt = nil
         edit.end("off")
         edit.pair.reset()
         homeDown = [:]
         longHoldUp = false
         let pending = checkPending
         let before = typist.screen
-        let allowed = typist.isComposing && frontGate.changeAllowed(frontNow()) && authReason() == nil
+        let allowed = typist.isComposing && tap?.isRunning == true && frontGate.changeAllowed(frontNow()) && authReason() == nil
         if let (d, t) = typist.finishRun(), let tap {
             if !allowed {
                 count("change-dropped-front")
@@ -662,7 +693,13 @@ final class Engine {
     }
 
     private func key(_ k: TapKey) -> TapAction {
-        if let a = spaceAsShift(k) { return a }
+        alone.anyKey()
+        if let a = spaceAsShift(k) {
+            alone.held(Keys.space, at: k.time)
+            return a
+        }
+        markBefore = markAt
+        markAt = nil
         if !(k.keyCode == Keys.forwardDelete && typist.settings.forwardDeleteNext) { typist.dropLatePick(.key) }
         if let r = authReason() {
             barTextMoved()
@@ -672,6 +709,7 @@ final class Engine {
             barTextMoved()
             return authPass(.terminalPassword)
         }
+        let hand = aloneKey(k)
         if !k.isRepeat { keyWait.took(pressed: k.time, at: ProcessInfo.processInfo.systemUptime).forEach { count($0) } }
         sites?.key(at: ProcessInfo.processInfo.systemUptime)
         if readAboveOn { focus.typed(text: k.flags.intersection([.maskCommand, .maskControl, .maskAlternate]).isEmpty) }
@@ -701,7 +739,7 @@ final class Engine {
                 longHoldUp = false
             }
             for c in Array(homeDown.keys) where homeDown[c]?.next == nil { homeDown[c]?.next = k.keyCode }
-            if Keys.map.home[k.keyCode] != nil { homeDown[k.keyCode] = (k.time, nil) }
+            if HandAlone.map(hand).home[k.keyCode] != nil { homeDown[k.keyCode] = (k.time, nil) }
         }
         if !k.isRepeat {
             if (k.keyCode == Keys.returnKey || k.keyCode == Keys.keypadEnter) && typist.isComposing, let l = lastKeyTime {
@@ -716,19 +754,20 @@ final class Engine {
             }
             lastKeyTime = k.time
         }
-        if nextByShiftsOn, let a = selectionKey(k, gesture: gesture) { return a }
+        if nextByShiftsOn, let a = selectionKey(k, hand: hand, gesture: gesture) { return a }
         if k.isRepeat && holds.isHeld(k.keyCode) {
             count("home-repeat-swallowed")
             return .swallow
         }
         let before = (run: typist.runsEnded, stamp: typist.stamps.last)
         barEmptied = false
-        let action = keyDown(k)
+        recognised = nil
+        let action = keyDown(k, hand: hand)
         runReturn = false
         barTextKey(k, action)
         if !k.isRepeat {
             let shortcut: CGEventFlags = [.maskCommand, .maskControl, .maskAlternate, .maskSecondaryFn]
-            let took = Keys.map.home[k.keyCode] != nil && k.flags.intersection(shortcut).isEmpty && typist.isComposing
+            let took = HandAlone.map(recognised ?? hand).home[k.keyCode] != nil && k.flags.intersection(shortcut).isEmpty && typist.isComposing
                 && typist.stamps.last != nil && (typist.runsEnded != before.run || typist.stamps.last != before.stamp)
             holds.keyDown(k.keyCode, stamp: took ? typist.stamps.last : nil, at: k.time)
             if took, let s = typist.stamps.last { typist.watchOwnLetter(s) }
@@ -753,16 +792,105 @@ final class Engine {
     }
 
     private func modifier(_ code: UInt16, _ flags: UInt64, _ time: TimeInterval) {
+        aloneEvent(alone.modifier(code, flags: flags, at: time, password: self.authReason() != nil || self.passwordLine,
+                                  takes: self.decoder.takesHands))
         guard code == Keys.leftShift || code == Keys.rightShift else { return }
         shiftEvent(code, down: ShiftPair.isDown(code, flags: flags), at: time)
     }
 
+    private func leftKey(_ code: UInt16, _ flags: CGEventFlags) -> UInt16? {
+        guard alone.now == .left,
+              let to = Keys.leftAlone(code, shortcut: !flags.intersection([.maskCommand, .maskControl, .maskAlternate]).isEmpty)
+        else { return nil }
+        count(to == Keys.returnKey ? "left-tab-return" : "left-tilde-tab")
+        return to
+    }
+
+    private func aloneKey(_ k: TapKey) -> Hand? {
+        if let s = alone.ended { recognisedOver(s, back: false) }
+        let r = alone.key(k.keyCode, shortcut: !k.flags.intersection([.maskCommand, .maskControl]).isEmpty, at: k.time,
+                          takes: self.decoder.takesHands)
+        aloneEvent(r.event)
+        return r.mark
+    }
+
+    private func recognise(_ k: TapKey, _ input: inout KeyInput) {
+        guard alone.odds.on else { return }
+        if let s = alone.ended { recognisedOver(s) }
+        if !k.isRepeat, case let .recognised(h)? = alone.goesIn(
+            k.keyCode, shortcut: !k.flags.intersection([.maskCommand, .maskControl]).isEmpty, takes: self.decoder.takesHands,
+            standing: self.typist.standing(ofRun:), ofOneHand: self.typist.wordIsOf) {
+            let again = typist.handAlone(h, run: alone.odds.run)
+            if !typist.tookIn.isEmpty { markTakenIn(typist.tookIn) }
+            count("hand-recognised-\(h.rawValue)")
+            Log.event("hand-recognised", [("left", h == .left ? 1 : 0), ("keys", Double(alone.odds.keys)),
+                                          ("off_row", Double(alone.odds.offRow)), ("log_odds", alone.odds.logOdds),
+                                          ("typed_again", Double(again))])
+            input.hand = h
+            recognised = h
+        }
+        input.run = alone.run
+    }
+
+    private func recognisedOver(_ s: HandAlone.Stretch, back: Bool = true) {
+        alone.endTold()
+        let keys = typist.standing(ofRun: s.run), odds = alone.odds
+        let again = back ? typist.bothHands(run: s.run) { odds.stays(s.hand, whole: $0, begun: $1) } : 0
+        if again > 0 && s.lines == 0 { alone.odds.over(both: keys) }
+        count("hand-recognised-over-\(again > 0 ? "taken-back" : "held")")
+        Log.event("hand-recognised-over", [("left", s.hand == .left ? 1 : 0), ("lasted", Double(s.lasted)), ("keys", Double(s.keys)),
+                                           ("off_row", Double(s.offRow)), ("returns", Double(s.lines)), ("typed_again", Double(again))])
+    }
+
+    private func markTakenIn(_ c: [Character]) {
+        let now = ProcessInfo.processInfo.systemUptime
+        fieldLine.tookIn(c)
+        if barText.on { barText.tookIn(c, now: now) }
+        if typist.isComposing { line.tookIn(typist.screen, run: typist.runsEnded, now: now) }
+    }
+
+    private func keepHandCounts() {
+        let c = alone.odds.counts
+        guard alone.odds.on, c != handCountsKept else { return }
+        handCountsKept = c
+        Self.keptCounts?.set(c.kept, forKey: "autoHand")
+        Log.event("hand-odds", [("runs", Double(c.runs)), ("tapped", Double(c.tapped)), ("keys", Double(c.keys)),
+                                ("off_row", Double(c.offRow))])
+    }
+
+    private func aloneDecoder() { aloneEvent(alone.decoder(takes: decoder.takesHands)) }
+
+    private func aloneEvent(_ e: HandAlone.Event?) {
+        guard let e else { return }
+        switch e {
+        case let .on(hand, was):
+            count("hand-alone-on-\(hand.rawValue)")
+            Log.event("hand-alone-on", [("left", hand == .left ? 1 : 0), ("other_before", was == nil ? 0 : 1)])
+        case .recognised:
+            break
+        case let .off(why):
+            count("hand-alone-off-\(why.rawValue)")
+            Log.event("hand-alone-off", [("other_half_key", why == .otherHalfKey ? 1 : 0),
+                                         ("home_row_off", why == .homeRowOff ? 1 : 0), ("decoder", why == .decoder ? 1 : 0)])
+            if why != .otherHalfKey, let s = alone.ended { recognisedOver(s, back: false) }
+        case .same:
+            count("triple-tap-same-hand")
+        case .notTaken:
+            count("triple-tap-decoder-takes-no-hands")
+        case .handSet:
+            count("triple-tap-hand-set")
+        case .switchOff:
+            count("hand-alone-left-option-off")
+            DispatchQueue.main.async { [weak self] in self?.onHandOff?() }
+        }
+    }
+
     private func spaceAsShift(_ k: TapKey) -> TapAction? {
-        guard k.keyCode == Keys.space, let h = Keys.map.hand, h != .all, nextByShiftsOn else { return nil }
+        guard k.keyCode == Keys.space, alone.now != nil, nextByShiftsOn else { return nil }
         if k.isRepeat { return edit.pair.spaceShift != nil ? .swallow : nil }
         guard k.flags.intersection([.maskCommand, .maskControl, .maskAlternate, .maskSecondaryFn]).isEmpty,
-              edit.pair.spaceFor(at: k.time) != nil, authReason() == nil, !passwordLine, frontGate.allows(frontNow()),
-              let code = edit.pair.spaceDown(at: k.time) else { return nil }
+              typist.isComposing, edit.pair.spaceFor() != nil, authReason() == nil, !passwordLine,
+              frontGate.allows(frontNow()), let code = edit.pair.spaceDown() else { return nil }
         count("space-as-shift")
         shiftEvent(code, down: true, at: k.time)
         return .swallow
@@ -790,11 +918,12 @@ final class Engine {
         edit.act(g)
     }
 
-    private func selectionKey(_ k: TapKey, gesture: Bool) -> TapAction? {
+    private func selectionKey(_ k: TapKey, hand: Hand?, gesture: Bool) -> TapAction? {
         let held = TapKey(keyCode: k.keyCode, flags: edit.pair.noCapital ? k.flags.subtracting(.maskShift) : k.flags,
                           isRepeat: false, time: k.time)
-        let input = layout.input(keyCode: k.keyCode, flags: held.flags)
-        return edit.key(input, held: held, isRepeat: k.isRepeat, gesture: gesture) ? .swallow : nil
+        var input = layout.input(keyCode: k.keyCode, flags: held.flags)
+        input.hand = hand
+        return edit.key(input, held: HeldKey(key: held, hand: hand), isRepeat: k.isRepeat, gesture: gesture) ? .swallow : nil
     }
 
     private func wireEdit() {
@@ -802,7 +931,7 @@ final class Engine {
         edit.log = { Log.event("selection", $0) }
         edit.fit = { [weak self] keys in
             guard let self else { return .noWord }
-            return self.typist.selectFit(keys, reach: self.selectReachNow())
+            return self.typist.selectFit(keys, reach: self.selectReachNow(), hands: self.edit.asked)
         }
         edit.pick = { [weak self] keys, letters, fresh in self?.selectTap(keys, letters, fresh) ?? .none }
         edit.next = { [weak self] sequence in self?.nextByShifts(sequence: sequence) }
@@ -838,13 +967,14 @@ final class Engine {
         lastGesture = (bin, kind)
     }
 
-    private func typeAgain(_ keys: [TapKey]) {
+    private func typeAgain(_ keys: [HeldKey]) {
         guard let tap else { return }
-        for k in keys {
+        for held in keys {
+            let k = held.key
             let shift = k.flags.contains(.maskShift) || k.flags.contains(.maskAlphaShift)
             let ch = layout.character(keyCode: k.keyCode, shift: shift).map { String($0) } ?? ""
             barEmptied = false
-            let action = keyDown(k)
+            let action = keyDown(k, hand: held.hand)
             barTextKey(k, action)
             switch action {
             case .swallow:
@@ -864,14 +994,16 @@ final class Engine {
         }
     }
 
-    private func selectTap(_ sel: [Character], _ letters: [Int: Character], _ fresh: Bool) -> ShiftEdit<TapKey>.Pick {
+    private func selectTap(_ sel: [Character], _ letters: [Int: Character], _ fresh: Bool) -> ShiftEdit<HeldKey>.Pick {
         typist.selectKeys = sel
         typist.selectLetters = letters
+        typist.selectHands = edit.asked
         typist.selectFresh = fresh
         typist.selectReach = selectReachNow()
         defer {
             typist.selectKeys = nil
             typist.selectLetters = [:]
+            typist.selectHands = []
         }
         nextByShifts()
         return typist.selected != nil ? .changed : typist.selectMissed ? .none : .same
@@ -919,6 +1051,7 @@ final class Engine {
     }
 
     private func keyUp(_ code: UInt16, at t: TimeInterval) {
+        alone.keyUp(code)
         if code == Keys.space, let shift = edit.pair.spaceUp() {
             shiftEvent(shift, down: false, at: t)
             return
@@ -993,7 +1126,7 @@ final class Engine {
         }
     }
 
-    private func keyDown(_ k: TapKey) -> TapAction {
+    private func keyDown(_ k: TapKey, hand: Hand? = nil) -> TapAction {
         let t0 = ProcessInfo.processInfo.systemUptime
         let inPanel = field.on && field.spotlight
         defer { if inPanel && !(field.on && field.spotlight) { flushCounts() } }
@@ -1039,6 +1172,10 @@ final class Engine {
             && front == "com.apple.Terminal" {
             input = KeyInput(keyCode: Keys.backspace, modifiers: .option, character: nil)
         }
+        input.hand = hand
+        typist.takesLead = !spotlight
+        if typist.leads, markBefore.map({ t0 - $0.at > Self.idleEnd || !FrontGate.same($0.place, place) }) ?? true { typist.forgetLead() }
+        if wasComposing || norman { recognise(k, &input) }
         field.inBar = !spotlight && fieldKindOn && focus.kind == "address"
         let found = field
         decoder.contextApp = front
@@ -1049,6 +1186,8 @@ final class Engine {
         decoder.pageKind = fieldKindOn ? focus.page.kind : nil
         typist.longWait = decoder.contextKind == "address" ? AddressBar.wait : nil
         typist.splits = decoder.contextKind != "address"
+        typist.keyTime = k.time
+        typist.pauseHolds = decoder.contextKind != "address"
         field.note(input, app: front)
         noteBarWord(input, at: t0)
         typist.holdLearning = PageBrowser.all[front ?? ""] != nil
@@ -1076,6 +1215,7 @@ final class Engine {
         if lineKind == .types && !typist.isComposing {
             applyLine(fieldLine.passed(input.modifiers.contains(.option) ? nil : input.character))
         }
+        markAt = typist.leads ? (t0, place) : nil
         let way = routed.way
         let started = routed.started
         if pending && input.keyCode != Keys.backspace && (!typist.isComposing || typist.runsEnded != runsBefore) {
@@ -1195,7 +1335,7 @@ final class Engine {
                                  buttonDown: CGEventSource.buttonState(.combinedSessionState, button: .left),
                                  lastKeyAt: lastKeyAt)
         if field.on != was { count(field.on ? "address-entered" : "address-left") }
-        if b.mark != nil, let tap {
+        if b.mark != nil, let tap, tap.isRunning {
             switch barFocus.markBack(b, composing: typist.isComposing, lastKeyAt: lastKeyAt, ownInFlight: tap.ownInFlight,
                                      buttonDown: CGEventSource.buttonState(.combinedSessionState, button: .left)) {
             case .lookAgain?:
@@ -1981,7 +2121,7 @@ final class Engine {
     }
 
     private func repair(from shown: [Character]) -> Bool {
-        guard let tap, repairs < Self.maxRepairs, field.on && field.spotlight, checkable else { return false }
+        guard let tap, tap.isRunning, repairs < Self.maxRepairs, field.on && field.spotlight, checkable else { return false }
         let model = typist.screen
         let (d, text) = PanelRepair.edit(field: shown, model: model)
         repairs += 1
@@ -2006,7 +2146,7 @@ final class Engine {
         typist.drop()
         edit.end("auth")
         runEnded()
-        guard mayType, let tap, shown > 0 || !typed.isEmpty else { return }
+        guard mayType, let tap, tap.isRunning, shown > 0 || !typed.isEmpty else { return }
         tap.mark = nil
         tap.clearEachBackspace = false
         tap.correct(deleteCount: shown, text: typed)
@@ -2329,6 +2469,7 @@ final class Engine {
         for (k, n) in decoder.takeFronts() { counts[k, default: 0] += n }
         for (k, n) in decoder.takeErrors() { counts[k, default: 0] += n }
         for (k, n) in wordWatch.take() { counts[k, default: 0] += n }
+        keepHandCounts()
         guard !counts.isEmpty || keys > 0 else { return }
         var fields: [(String, Double)] = [("keys", Double(keys))]
         for (k, v) in counts.sorted(by: { $0.key < $1.key }) { fields.append((k, Double(v))) }

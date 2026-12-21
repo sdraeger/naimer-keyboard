@@ -23,12 +23,12 @@ It is for English text, on a Mac with Apple silicon and macOS 14 or later.
   |---|---|---|---|---|---|---|---|---|---|---|
   | Letters | q a z | w s x | e d c | r f v | t g b | y h n | u j m | i k , | o l . | p ; / ' |
 
-- Recent words can still change as you type on.
+- Earlier words of the line can still change as you type on, up to 50 words back, and when you pause, the whole line shows as the keyboard reads it.
 - If a word is wrong, press **both Shift keys** and let go at once: left one first for the next reading of the last word, right one first for the next reading of the whole line.
 - To type a letter exactly, press its own key (`e` for e).
 - Space, Return, Backspace, Caps Lock, digits and the other signs work as normal (Backspace with one exception, in [Typing](docs/TYPING.md)).
 - **26 keys:** tap the right Option key three times quickly to type with every letter on its own key, as on any keyboard. The keyboard then only corrects your typos. Three more taps bring the ten keys back.
-- `naimer-keyboard hand right | left | both`: type with one hand. Each key of that half also stands for its mirror key (j or f, u or r), and the keyboard picks which.
+- **One hand:** type with one hand and the keyboard switches to it by itself after a few keys: each key of that half then also stands for its mirror key (j or f, u or r). A key of the other half switches back. `naimer-keyboard hand right` or `left` sets a hand for good ([details](docs/TYPING.md)).
 
 ## Privacy
 

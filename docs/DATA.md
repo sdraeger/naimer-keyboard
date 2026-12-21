@@ -16,7 +16,11 @@ licences are in [THIRD_PARTY.md](../THIRD_PARTY.md). Each can be checked with `s
 | `homerow/sentence/slipctx-left.npz` | 259,071 | `f7704f61b5ae285d9b12c0cee60d4c05082636bde54554c52f9eaada308a99a1` |
 | `homerow/sentence/slipctx-right.npz` | 258,359 | `212352e8a3b822117cea9189dc9d9c21bbf42f04588aa3aee9312de90cbf0955` |
 | `homerow/sentence/slipctx.npz` | 173,237 | `83956327b96d504adfba6159d95ab981a9044ce287896443d48f90834f1840c8` |
+| `homerow/sentence/slipgap.json` | 8,968 | `d07453d594c48f5e8b657d1003e3bdd3fa9ad6d8eeb9911681b879ddb5431670` |
+| `homerow/sentence/slipspace.json` | 1,552 | `758b1d610a9929b004654e759939be35c0fe3120e98389d2381ceef1ea99c948` |
+| `homerow/sentence/slipstay.json` | 2,201 | `9f14a4b2ff8080dd64417ccd60825f26b620d95eac4587485bae99b5ab0c304c` |
 | `homerow/sentence/sliptab-all.json` | 43,097 | `9601773fb226e527bed1002dbd48917654fcaa5c91e89b1982c4f94536d8f195` |
 | `homerow/sentence/sliptab-left.json` | 12,456 | `1ff201c6295acd27b3a06f175b4b8dc7c9a0cb3f6593969343708b6463622742` |
 | `homerow/sentence/sliptab-right.json` | 12,458 | `6ecd876037a5cfd275feab88cdf613bbf99424adf758aa54226f36a943888a65` |
 | `homerow/sentence/sliptab.json` | 6,339 | `198f1a8c66cb32305f8d8facb0d926d40ae8f508dbe6bee45be6c0cab0ceafa7` |
+| `homerow/sentence/slipwhich.json` | 3,904 | `8ff28c779a408b16b26ddf428828b0cae42e91e3e84a6a3378491dc19de25e92` |

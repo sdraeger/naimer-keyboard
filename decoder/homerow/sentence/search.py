@@ -65,9 +65,9 @@ def _osa(a, b, most):
         before, prev = (prev, cur)
     return prev[-1]
 
-def _kept(it, st, code, most):
+def _kept(it, st, code, most, stand=None):
     n, m = (len(it), len(code))
-    pl = code.translate(STAND)
+    pl = code.translate(STAND if stand is None else stand)
     prev = row = None
     for i in range(n + 1):
         cur = [most + 1] * (m + 1)
@@ -135,12 +135,24 @@ def _dist_many(a, sa, C, L, P, most):
     out[ok] = row[np.flatnonzero(ok), k[ok]]
     return out
 
-def taker(it):
+class Codes:
+
+    def __init__(self, stand, stand_m, held, held_m, shk, cols):
+        self.STAND, self.STAND_M, self.HELD, self.HELD_M, self.SHK, self.COLS = (stand, stand_m, held, held_m, shk, cols)
+        self.SA = np.frombuffer(stand, np.uint8).astype(bool)
+        self.SHKA = np.frombuffer(shk, np.uint8).astype(bool)
+        self.COLSA = np.frombuffer(cols, np.uint8)
+TEN = Codes(STAND, STAND_M, HELD, HELD_M, SHK, COLS)
+
+def taker(it, tb=None):
+    tb = TEN if tb is None else tb
+    STAND, STAND_M, HELD, HELD_M, SHK, COLS = (tb.STAND, tb.STAND_M, tb.HELD, tb.HELD_M, tb.SHK, tb.COLS)
+    _STAND_A, _SHK_A, _COLS_A = (tb.SA, tb.SHKA, tb.COLSA)
     it = bytes(it)
     n = len(it)
     sts = it.translate(STAND)
     st = it.translate(STAND_M) if MARKS else sts
-    known = sum((t >= KNOWN for t in it))
+    known = sum((KNOWN <= t < KNOWN + 95 for t in it))
     none = n > SLIP_MAX_KEYS or b'\x01' in it.translate(HELD_M if MARKS else HELD) or (n and known == n)
     first = sts.count(1) == 1 and sts[0] == 1 and SHK[it[0]] and (known == st.count(1) - sts.count(1))
     plain = not st.count(1)
@@ -159,7 +171,7 @@ def taker(it):
             return b'\x01' not in code.translate(SHK) and _osa(it, code, SLIP_MAX_DISTANCE) <= SLIP_MAX_DISTANCE
         if first and SHK[code[0]] and (b'\x01' not in code[1:].translate(SHK)) and (_osa(cols, code.translate(COLS), SLIP_MAX_DISTANCE) <= SLIP_MAX_DISTANCE):
             return True
-        return _kept(it, st, code, SLIP_MAX_DISTANCE)
+        return _kept(it, st, code, SLIP_MAX_DISTANCE, STAND)
 
     def many(codes):
         N = len(codes)
@@ -243,18 +255,18 @@ def readings(it, slip, maxslip=18, exact=False, pre=None, tau=None):
                 out.append((it[:i] + bytes([R.KEY0 + 2 * k + s]) + it[i:], c))
     return out
 
-def split_readings(it, slip):
+def split_readings(it, slip, tau=None):
     if TAB is not None:
-        return TAB.split_readings(it, slip)
+        return TAB.split_readings(it, slip, tau) if _ctxd() else TAB.split_readings(it, slip)
     n = len(it)
     if n < 2 or n > 24 or slip['rate'] <= 0:
         return []
     c = math.log(slip['rate'] * slip['nospace'] / (n - 1))
     return [(it[:i] + bytes([SP]) + it[i:], c) for i in range(1, n)]
 
-def joined_readings(a, b, slip):
+def joined_readings(a, b, slip, tau=None):
     if TAB is not None:
-        return TAB.joined_readings(a, b, slip)
+        return TAB.joined_readings(a, b, slip, tau) if _ctxd() else TAB.joined_readings(a, b, slip)
     r = slip['rate']
     if r <= 0 or not a or (not b) or (len(a) + len(b) > 24):
         return []
@@ -310,9 +322,14 @@ def token_strings(tok, vocab):
     return out
 
 class Tokens:
+    unknown = UNKNOWN
 
     def __init__(self, tok, V):
-        self.S = S = token_strings(tok, V)
+        self._index(token_strings(tok, V), code_of)
+        self.NL = tok.encode('\n', add_special_tokens=False).ids[0]
+
+    def _index(self, S, code_of):
+        self.S = S
         self.by = [{}, {}]
         for i, s in enumerate(S):
             if not s or '\n' in s:
@@ -328,8 +345,10 @@ class Tokens:
                     self.by[0].setdefault(bytes([SP]) + c, []).append(i)
         self.by = [{c: np.array(v, np.int64) for c, v in d.items()} for d in self.by]
         self.more = [{c[:k] for c in d for k in range(1, len(c))} for d in self.by]
-        self.NL = tok.encode('\n', add_special_tokens=False).ids[0]
         self.space = self.by[1].get(b'', np.zeros(0, np.int64))
+
+    def goes_on(self, s, p):
+        return (p.translate(UNKNOWN) if max(p) >= KNOWN else p) in self.more[s]
 
     def breaks(self, tok):
         out, br = (np.full(len(self.S), -1, np.int64), tok.id_to_token(self.NL))
@@ -350,7 +369,7 @@ class Tokens:
 
 class Word:
 
-    def __init__(self, rd, o):
+    def __init__(self, rd, o, T=None):
         n, cost = (np.array([len(c) for c, _ in rd]), np.array([x for _, x in rd]))
         R_, D = (len(rd), int(n.max()))
         W = D // 8 + 1
@@ -375,26 +394,26 @@ class Word:
         self.fin, self.ub, self.heur = (x.astype(np.float32) for x in (self.fin, self.ub, self.heur))
         self.kid = np.searchsorted(at[r, d], np.arange(N + 1)) + 1
         self.buf, self.at, self.n = (A.tobytes(), np.concatenate([[0], r * D]), np.concatenate([[0], d + 1]))
-        self.T, self.ent = (o.T, {})
+        self.T, self.ent = (o.T if T is None else T, {})
 
     def keys(self, j):
         a = int(self.at[j])
         return self.buf[a:a + int(self.n[j])]
 
     def before(self, keys):
-        last = np.frombuffer(self.buf.translate(UNKNOWN), np.uint8)[(self.at + self.n - 1)[1:]]
+        last = np.frombuffer(self.buf.translate(self.T.unknown), np.uint8)[(self.at + self.n - 1)[1:]]
         up = np.repeat(np.arange(len(self.n)), np.diff(self.kid))
         return [j for j in np.unique(up[np.isin(last, list(keys))]).tolist() if j]
 
     def entries(self, q, s):
         e = self.ent.get((q, s))
         if e is None:
-            toks, nd, n0, more, kid = ([], [], int(self.n[q]), self.T.more[s], self.kid)
+            toks, nd, n0, on, kid = ([], [], int(self.n[q]), self.T.goes_on, self.kid)
             stack = list(range(kid[q], kid[q + 1]))
             while stack:
                 j = stack.pop()
                 p = self.keys(j)[n0:]
-                if (p.translate(UNKNOWN) if max(p) >= KNOWN else p) in more:
+                if on(s, p):
                     stack.extend(range(kid[j], kid[j + 1]))
                 a = self.T.get(s, p)
                 if a is not None:
@@ -409,11 +428,11 @@ class Word:
         return e
 
 class Hyp:
-    __slots__ = ('b', 'text', 'lang', 'keys', 'row', 'word', 'node', 'end', 'path', 'cols', 'ub')
+    __slots__ = ('b', 'text', 'lang', 'keys', 'row', 'word', 'node', 'end', 'path', 'cols', 'ub', 'at', 'ws')
 
-    def __init__(self, b, text, lang, keys, row, path, cols, word=None, node=0, end=0, ub=0.0):
+    def __init__(self, b, text, lang, keys, row, path, cols, word=None, node=0, end=0, ub=0.0, at=0, ws=()):
         self.b, self.text, self.lang, self.keys, self.row, self.path, self.cols = (b, text, lang, keys, row, path, cols)
-        self.word, self.node, self.end, self.ub = (word, node, end, ub)
+        self.word, self.node, self.end, self.ub, self.at, self.ws = (word, node, end, ub, at, ws)
 
 class Line:
 
@@ -431,8 +450,12 @@ class Line:
     def ctx(self, b):
         if not _ctxd() or not 0 <= b < len(self.words):
             return (None, None)
+        tau = self.taus[b] if self.taus and b < len(self.taus) else None
+        hk = getattr(self.o, 'hk', None)
+        if hk is not None:
+            return (hk.pre(self.words, b), tau)
         from homerow.sentence.slipctxtab import pre_of
-        return (pre_of(self.words, b, TAB.symtab, TAB), self.taus[b] if self.taus and b < len(self.taus) else None)
+        return (pre_of(self.words, b, TAB.symtab, TAB), tau)
 
     def bar(self, end):
         o, p = (self.o, self.pools.get(end) or [])
@@ -468,6 +491,7 @@ class Line:
                         h.b -= 50
                         h.keys -= 50
                         h.text += '?'
+                        h.ws = None
                     self.pools[self.b + 1] = p
                 del self.pools[self.b]
         if not new:
@@ -484,7 +508,7 @@ class Line:
                 return [(h, None, 0, 3, self.n) for h in self.pools[self.b]]
             new = [(o.word(self.words[self.b][1], None, False, *self.ctx(self.b)), self.b + 1)]
             if self.b + 1 < self.n and self.words[self.b + 1][0] == ' ' and o.joined:
-                w = o.word(self.words[self.b][1], self.words[self.b + 1][1])
+                w = o.word(self.words[self.b][1], self.words[self.b + 1][1], tau=self.ctx(self.b)[1])
                 if w is not None:
                     new.append((w, self.b + 2))
         sep = self.words[self.b][0]
@@ -558,9 +582,10 @@ class Line:
         xo = getattr(self, 'xo', {}).get((id(c[0]), t, j), x)
         text = h.text + o.T.S[t]
         path, cols = (h.path + (uid,), h.cols + (col,))
+        at = h.at if h.word is not None else len(h.text)
         if fin:
             ch = float(w.fin[j])
-            f = Hyp(h.b + o.lam * x + ch, text, h.lang + x, h.keys + ch, row, path, cols)
+            f = Hyp(h.b + o.lam * x + ch, text, h.lang + x, h.keys + ch, row, path, cols, ws=None if h.ws is None else h.ws + (text[at:].lstrip(' \n'),))
             pool = self.pools.setdefault(end, [])
             for i, p in enumerate(pool):
                 if p.text == text:
@@ -572,7 +597,7 @@ class Line:
             pool.sort(key=lambda z: -z.b)
             del pool[o.beam:]
         if ub > -1e+20:
-            self.active.append(Hyp(h.b + o.lam * xo, text, h.lang + xo, h.keys, row, path, cols, w, j, end, ub))
+            self.active.append(Hyp(h.b + o.lam * xo, text, h.lang + xo, h.keys, row, path, cols, w, j, end, ub, at, h.ws))
 
 class Search:
 
@@ -587,6 +612,7 @@ class Search:
         self.steps = self.nrows = 0
         self._w, self._set = ({}, None)
         self.words = None
+        self.hk = None
 
     def _trees(self):
         key = (self.rho, tuple(sorted(self.slip.items())), None if TAB is None else TAB.version)
@@ -595,6 +621,9 @@ class Search:
         return self._w
 
     def word(self, a, b=None, rare=False, pre=None, tau=None):
+        hk = getattr(self, 'hk', None)
+        if hk is not None and hk.owns(a, b):
+            return hk.word(self, a, b, rare, pre, tau)
         a, b, W = (bytes(a), None if b is None else bytes(b), self._trees())
         if _ctxd():
             k = (a, b, rare, pre, None if tau is None else tuple(tau))
@@ -606,15 +635,19 @@ class Search:
             elif rare:
                 rd = rare_readings(a, self.slip, pre, tau)
             elif b is not None:
-                rd = joined_readings(a, b, self.slip)
+                rd = joined_readings(a, b, self.slip, tau)
             else:
-                rd = readings(a, self.slip, pre=pre, tau=tau) + (split_readings(a, self.slip) if self.joined else [])
+                rd = readings(a, self.slip, pre=pre, tau=tau) + (split_readings(a, self.slip, tau) if self.joined else [])
             if TAKES and b is None and (rare != 'exact'):
                 rd = [z for z, k in zip(rd, taker(a).many([c for c, _ in rd])) if k]
             W[k] = Word(rd, self) if rd else None
         return W[k]
 
     def rare(self, a, pre=None, tau=None):
+        hk = getattr(self, 'hk', None)
+        if hk is not None and hk.owns(a):
+            yield from hk.rare(self, a, pre, tau)
+            return
         a = bytes(a)
         if _ctxd():
             k = (a, None, True, pre, None if tau is None else tuple(tau))

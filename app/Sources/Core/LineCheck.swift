@@ -224,6 +224,14 @@ final class LineCheck {
         lateAt = now + Self.late
     }
 
+    func tookIn(_ s: [Character], run r: Int, now: TimeInterval) {
+        guard on else { return }
+        field += 1
+        run = r
+        newRun()
+        note(s, run: r, now: now)
+    }
+
     static func loosened(_ l: Int, _ old: [Character], _ new: [Character]) -> Int {
         var p = 0
         while p < old.count && p < new.count && old[p] == new[p] { p += 1 }
@@ -480,6 +488,18 @@ final class FieldLine {
         var s = Step()
         if let c { since = Array((since + [c]).suffix(Self.most)) } else { unknown(&s, composing: false) }
         return s
+    }
+
+    func tookIn(_ c: [Character]) {
+        guard on else { return }
+        if since.suffix(c.count).elementsEqual(c) {
+            since.removeLast(c.count)
+        } else if since.isEmpty, let k = known, k.suffix(c.count).elementsEqual(c) {
+            known = Array(k.dropLast(c.count))
+        } else {
+            known = nil
+            since = []
+        }
     }
 
     func lost() -> Step {

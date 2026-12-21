@@ -391,6 +391,8 @@ _C_ATTN_F0 = _attn_g1_f0
 
 class Cache:
     fixed = None
+    names = ()
+    lines, head = ((), None)
 
     def __init__(self, w, dev=None, dt=None):
         self.w = w

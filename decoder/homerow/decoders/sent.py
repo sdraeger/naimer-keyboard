@@ -13,6 +13,7 @@ from homerow.sentence import retype as RT
 from homerow.sentence import standing
 from homerow.sentence import off as part_off
 from homerow.sentence import slipcount as SC
+from homerow import keymap as _KM
 from homerow.keymap import CANDIDATES, HOME_KEYS, SHIFTED, encode
 CONTEXT_CHARS = None
 KEEP_LINE = 4000
@@ -21,12 +22,15 @@ WINDOW_PROBE = 64
 SESSION_PIECES = 1500
 UNSHIFTED = {k: frozenset((c for c in v if not (c.isupper() or c in SHIFTED))) for k, v in CANDIDATES.items()}
 SHIFTS = {k: frozenset((c for c in v if c.isupper() or c in SHIFTED)) for k, v in CANDIDATES.items()}
+ONE_HAND = getattr(_KM, 'HAND', '') in ('left', 'right') and _KM.HAND_ROWS == 'all'
 _engine = None
 _run = None
 _recent = []
 _times = None
 _app = None
 _against = None
+_hands = None
+_pause_line = False
 _typing = None
 _sites = None
 RETYPE = os.environ.get('HOMEROW_SENT_RETYPE', '1') not in ('', '0')
@@ -47,9 +51,12 @@ _sc_idle = False
 _po = None
 _po_due = False
 _po_wait = []
+_keeper = None
+_words = None
+_skip = None
 
 def _open():
-    global _engine, _times
+    global _engine, _times, _keeper, _skip, _words
     if _engine is None:
         from homerow import record as REC
         if not os.environ.get('HOMEROW_SENT_TEXT') and (not os.environ.get('HOMEROW_SENT_FRONT')):
@@ -100,8 +107,40 @@ def codes_of(typed, fixed, caps, E):
                 out.append(E.known(a))
             elif set(a) <= SHIFTS[c]:
                 out.append(E.key(c, 1))
-            elif set(a) <= UNSHIFTED[c]:
+            elif set(a) <= UNSHIFTED[c] or (ONE_HAND and set(a) <= UNSHIFTED[c] | SHIFTS[c]):
                 out.append(E.key(c, 0))
+            else:
+                return None
+        if out[-1] is None:
+            return None
+    return out
+
+def codes_marked(typed, fixed, caps, E, marks, U):
+    out, caps, fixed = ([], set(caps or ()), fixed or {})
+    for i, c in enumerate(typed):
+        h = marks.get(i)
+        if h is None:
+            one = codes_of(c, {0: fixed[i]} if i in fixed else None, [0] if i in caps else None, E)
+            if one is None:
+                return None
+            out.append(U.remap(one)[0])
+            continue
+        H = U.left if h == 'left' else U.right
+        if c == ' ' or c == '\n':
+            out.append(E.SPACE if c == ' ' else E.BREAK)
+        elif c not in H.idx:
+            out.append(H.CODE.get(c))
+        else:
+            a = fixed.get(i)
+            key = H.base + 2 * H.idx[c]
+            if not a or i in caps:
+                out.append(key)
+            elif len(a) == 1 and (not (len(H.shifts[c]) == 1 and a in H.shifts[c])):
+                out.append(U.held(a, H))
+            elif set(a) <= H.shifts[c]:
+                out.append(key + 1)
+            elif set(a) <= H.unshifted[c] | H.shifts[c]:
+                out.append(key)
             else:
                 return None
         if out[-1] is None:
@@ -226,6 +265,8 @@ def above(text, app=None, before='', after='', keep_box=False, kind=None, chat=N
     return True
 
 def _note(r, typed, text, over=False):
+    if getattr(r, 'marked', False):
+        return
     try:
         tw, sw = (words(typed), words_for(typed, text))
         kinds, at, pos = ([], [], len(r.text))
@@ -267,7 +308,34 @@ def pause():
     if a >= len(t) or (a == 0 and _mid(r)):
         return []
     w = _engine.live.paused()
+    if getattr(_engine, 'people', None) is not None:
+        w = _engine.people.paused(_engine, w)
     return None if w is None else [a, len(t), w] if w else []
+
+def pause_line():
+    live = getattr(_engine, 'live', None)
+    if not _pause_line or _typing is None or _run is None or (_run[1].typed != _typing) or (getattr(live, 'back', None) is None):
+        return []
+    r, t = (_run[1], _typing)
+    if getattr(live, 'address', False) or getattr(r, 'marked', False) or (_mid(r) and ' ' not in t):
+        return []
+    ws = live.paused_line()
+    if not ws:
+        return ws
+    keys, now, out, b = (words(t), words_for(t, r.shown), [], len(t))
+    n = len(keys)
+    if len(now) != n or len(ws) < n - (keys[0][1] == ''):
+        return []
+    for i in range(n - 1, -1, -1):
+        a = b - len(keys[i][1])
+        if keys[i][1]:
+            w = ws[i - n]
+            if w != now[i][1] and (not (i == 0 and _mid(r))):
+                out.append([a, b, w])
+        b = a - len(keys[i][0])
+    head = [w for w in ws[:-1]]
+    live.offered = live._at_space and (live._at_space[0], ''.join((s + w for (s, _), w in zip(live._line[1], head))))
+    return out[::-1]
 
 def slip_report():
     return _slip_ready.pop(0) if _slip_ready else None
@@ -282,6 +350,14 @@ def line_end(typed, text):
     t = text[:-1] if isinstance(text, str) and text.endswith('\n') else r.shown
     _note(r, k + '\n', t + '\n')
     _retype_end(r)
+
+def _words_do(f):
+    global _words
+    try:
+        return f()
+    except Exception as e:
+        _words = None
+        part_off('keys', e)
 
 def _counts():
     global _rt
@@ -301,14 +377,22 @@ def _retype_seen(r, typed, context):
         ok = live is not None and LV is not None and (r.full is not None) and hasattr(live, 'states')
         old = r.rt.L
         r.rt.seen(typed, context, live if ok else None, r.full, LV, t=_sc_t if sc is not None else None)
+        if _words is not None and (_hands or getattr(r, 'hm', None)):
+            at = len(r.rt.L) - len(typed)
+            r.hm = {**{p: h for p, h in (getattr(r, 'hm', None) or {}).items() if p < at}, **{at + i: h for i, h in (_hands or {}).items()}}
         if sc is not None:
             sc.step(old, r.rt.L, _sc_t)
     except Exception:
         pass
 
 def _retype_end(r, wide_ok=True):
+    if getattr(r, 'marked', False):
+        if _words is not None and getattr(r, 'hm', None):
+            U, sc = (_union(), _slips())
+            _words_do(lambda: _words.take(r.rt, r.rt.ended(), sc.median if sc is not None else None, r.hm, {'left': U.left.key_of, 'right': U.right.key_of}))
+        return
     on, sc, po = (RETYPE and (not r.two), _slips(), _person())
-    if not on and sc is None and (po is None):
+    if not on and sc is None and (po is None) and (_words is None):
         return
     try:
         out = r.rt.ended()
@@ -318,6 +402,8 @@ def _retype_end(r, wide_ok=True):
         return
     if po is not None:
         _online_line(po, r, out)
+    if _words is not None:
+        _words_do(lambda: _words.take(r.rt, out, sc.median if sc is not None else None))
     if on:
         try:
             C = _counts()
@@ -336,23 +422,47 @@ def _ctx_timing():
     T = SD_.TAB
     sc = _slips() if T is not None and getattr(T, 'ctxd', False) and T.timing else None
     return sc is not None and sc.median is not None
+_COL = {} if getattr(_KM, 'HAND', '') else {c: i for i, c in enumerate('asetgynioh')}
+_pairs_own = (None, -1, None)
 
-def _line_taus(r, n=None, nonempty=False):
+def _own_pairs(G, sc):
+    global _pairs_own
+    if _pairs_own[0] is not G or not 0 <= sc.gaps - _pairs_own[1] < 64:
+        _pairs_own = (G, sc.gaps, G.own_pairs(sc.pairs))
+    return _pairs_own[2]
+
+def _line_taus(r, keys=None, nonempty=False):
     sc, T = (_slips(), getattr(r, 'rt', None))
-    if sc is None or sc.median is None or T is None or (T.L is None) or (T.T is None) or (len(T.T) != len(T.L)) or (n is not None and n != len(T.L)):
+    if sc is None or sc.median is None or T is None or (T.L is None) or (T.T is None) or (len(T.T) != len(T.L)):
         return None
-    out, cur, L, tt = ([], [], T.L, T.T)
+    L, tt, cut, m = (T.L, list(T.T), getattr(T, 'cut', ()), 0)
+    if keys is not None:
+        seps = (_engine.SPACE, _engine.BREAK)
+        m = len(keys) - len(L)
+        if m < 0 or any(((k in seps) != (c in ' \n') for k, c in zip(keys[m:], L))):
+            return None
+        L, tt = (''.join((' ' if k in seps else '.' for k in keys[:m])) + L, [None] * m + tt)
+    from homerow.sentence import search as SD
+    G = getattr(SD.TAB, 'gaps', None)
+    own = _own_pairs(G, sc) if G is not None else None
+    out, cur = ([], [])
     for p, ch in enumerate(L):
-        if ch in (' ', '\n'):
-            out.append(tuple(cur))
-            cur = []
+        g = sc._gap(tt[p - 1], tt[p]) if p and p - m not in cut else None
+        if G is not None:
+            x, y = (_COL.get(L[p - 1]) if p else None, _COL.get(ch))
+            b = G.step(g, sc.median, own[x][y] if x is not None and y is not None else 0.0) if g is not None else None
         else:
-            b = sc.bucket(sc._gap(tt[p - 1], tt[p]) if p else None)
-            cur.append(None if b == 'x' else int(b))
+            b = sc.bucket(g)
+            b = None if b == 'x' else int(b)
+        if ch not in (' ', '\n'):
+            cur.append(b)
+            continue
+        out.append(tuple(cur) if nonempty else tuple(cur) + (b,))
+        cur = []
     out.append(tuple(cur))
     if nonempty:
         return [x for x in out if x]
-    return out[1:] if out and (not out[0]) and (L[:1] in (' ', '\n')) else out
+    return out[1:] if L[:1] in (' ', '\n') else out
 
 def _slips():
     global _sc
@@ -411,12 +521,12 @@ def _retype_idle():
             a, d, fw, placed = C.wait.pop(0)
             C.on = (a, d, fw, placed, live._reading(a.S0, a.words, a.at))
         a, d, fw, placed, g = C.on
-        kept = (live.beam, live.inner, live.delta)
-        live.beam, live.inner, live.delta = RT.WIDE
+        kept, taus = ((live.beam, live.inner, live.delta), getattr(live, 'taus', None))
+        (live.beam, live.inner, live.delta), live.taus = (RT.WIDE, None)
         try:
             next(g)
         finally:
-            live.beam, live.inner, live.delta = kept
+            (live.beam, live.inner, live.delta), live.taus = (kept, taus)
         return True
     except StopIteration as e:
         C.on = None
@@ -448,7 +558,11 @@ def _person():
                         if not P.frozen:
                             raise ValueError('HOMEROW_SLIPS_ONLINE_FROZEN: not a state of this table')
                     elif sc is not None:
-                        P.load(sc.online)
+                        if not P.load(sc.online) or 2 * P.words < sum(sc.words.values()):
+                            P.rebuild(sc, [])
+                        if P.which is not None and (not P.which.seeded):
+                            P.which.seed(sc.slips)
+                            P.refresh()
                         sc.online_dump = P.dump
                     SD.TAB.person = P
                     _po = P
@@ -510,6 +624,7 @@ def _online_words(P, r, final=False):
     shown = T.text.split()
     if fin > done and (not r.two) and (len(shown) == len(sp)):
         post = _posteriors(r, range(done, fin))
+        T.post = {**(getattr(T, 'post', None) or {}), **post}
         tz = _line_taus(r, nonempty=True) if P.rule == 'ctx' and P.tab.timing else None
         got = []
         for j in range(done, fin):
@@ -539,28 +654,57 @@ def _online_line(P, r, out):
         labels, T, kept = ([], r.rt, None)
         if not said:
             for a, d, kind, fw in out:
-                if d == 1 and kind and (kind != 'space') and (a.final is not None):
+                if d != 1 or not kind or kind == 'space' or (a.final is None):
+                    continue
+                if P.stay is None or a.finished:
                     sl = SP.slip_of(a.keys, a.final, P.rule)
                     if sl is not None:
-                        labels.append((sl, P.w['retyped' if a.finished else 'mid']))
+                        labels.append((sl, P.w['retyped' if a.finished else 'mid'], a.keys, a.final, None))
+                else:
+                    for f, sl, b, x in P.caught(a.keys, a.word, SP.pre_letters(a.pre, len(a.pre)) if P.rule == 'ctx' else ()):
+                        labels.append((sl, P.w['mid'] * x, f, a.word, b))
             if T.L is not None and (not r.two):
                 sp, shown = (RT.spans(T.L), T.text.split())
                 if len(shown) == len(sp):
+                    sure = getattr(T, 'post', None) or {}
                     for j in range(getattr(T, 'po_kept', 0), len(sp)):
                         k, m = (T.L[sp[j][0]:sp[j][1]], encode(shown[j].lower()))
                         sl = SP.slip_of(k, m, P.rule) if k != m and (not _apostrophes_left_out(k, shown[j])) else None
                         if sl is not None:
-                            labels.append((sl, P.w['kept']))
+                            labels.append((sl, P.w['kept'] * sure.get(j, 1.0), k, m, None))
                 kept = len(sp)
         _online_flush(P)
         P.settle()
-        for sl, w in labels:
+        for sl, w, k, m, b in labels:
             P.slip(sl[0], sl[1], w)
+            P.label(k, m, w if w > 0 else 1.0, b)
+        if P.spaces is not None and (not said):
+            _online_spaces(P.spaces, T, out)
         if kept is not None:
             T.po_kept = kept
         _po_due = True
     except Exception as e:
         _po_stop(e)
+
+def _online_spaces(S, T, out):
+    for a, d, kind, fw in out:
+        if a.space is not None:
+            S.slip(a.space[0])
+    if T.L is None:
+        return
+    sp = RT.spans(T.L)
+    shown = [encode(w.lower()) for w in T.text.split()]
+    al, done, line = (RT.align([T.L[s:e] for s, e in sp], shown), getattr(T, 'po_spaces', 0), [])
+    for a, b, c, d in al or ():
+        if a >= done:
+            line += [len(k) for k in shown[c:d]]
+            if (b - a, d - c) != (1, 1):
+                S.slip('missed' if b - a < d - c else 'extra' if b - a > d - c else 'moved')
+        e = sp[b - 1][1]
+        if line and (b == len(sp) or T.L[e:e + 1] == '\n'):
+            S.line(line)
+            line = []
+    T.po_spaces = len(sp)
 
 def online_said(pairs):
     global _po_due
@@ -569,9 +713,10 @@ def online_said(pairs):
         return None
     from homerow.sentence import slipperson as SP
     try:
-        got = [sl for sl in (SP.slip_of(t, m, P.rule) if t != m else None for t, m in pairs) if sl is not None]
-        for sl in got:
+        got = [(sl, t, m) for sl, t, m in ((SP.slip_of(t, m, P.rule) if t != m else None, t, m) for t, m in pairs) if sl is not None]
+        for sl, t, m in got:
             P.slip(sl[0], sl[1], 1.0)
+            P.label(t, m)
     except Exception as e:
         _po_stop(e)
         return None
@@ -681,7 +826,7 @@ def _lead(r):
     return (r.keys[j:] if j else r.keys, r.text[j:], j)
 
 def _session(recent):
-    global _recent
+    global _recent, _skip
     if recent is None or recent == _recent:
         return
     old, new = (_recent, recent)
@@ -690,6 +835,10 @@ def _session(recent):
         for k in range(min(len(old), len(new)), -1, -1):
             if k == 0 or old[-k:] == new[:k]:
                 break
+    elif _skip is not None:
+        from homerow.sentence import after
+        k = after(new, _skip)
+    _skip = None
     more = new[k:]
     _recent = list(recent)
     if more:
@@ -710,12 +859,24 @@ def _start(run, recent, kind):
 def _ask(typed, fixed, context, caps, recent, run, kind=None, enter=False):
     if not plain(typed):
         return None
-    codes = codes_of(typed, fixed, caps, _engine)
-    if codes is None:
+    if _hands is None:
+        codes = codes_of(typed, fixed, caps, _engine)
+        if codes is None:
+            return None
+    elif _union() is None:
         return None
     if _run is None or run != _run[0] or (not context and _run[1].text and (len(typed) <= 1)) or (_run[1].ready_for is not None and (not _run[1].typed) and (_run[1].ready_for != (_app, kind))):
         _start(run, recent, kind)
     r = _run[1]
+    U = _set_marks(_hands is not None or getattr(r, 'marked', False))
+    if U is not None:
+        codes = codes_marked(typed, fixed, caps, _engine, _hands or {}, U)
+        if codes is None:
+            return None
+        if not getattr(r, 'marked', False):
+            r.marked = True
+            r.keys[:] = U.remap(r.keys)
+            r.codes = U.remap(r.codes)
     if kind is not None and r.kind is None and (not enter):
         r.kind, r.again = (kind, True)
         if hasattr(_engine, 'line'):
@@ -724,6 +885,31 @@ def _ask(typed, fixed, context, caps, recent, run, kind=None, enter=False):
         return None
     r.freeze(context)
     return (r, codes)
+
+def _set_marks(marks):
+    live = getattr(_engine, 'live', None)
+    U = _union() if marks else None
+    if live is not None and hasattr(live, 'hk'):
+        live.hk = U
+    return U
+
+def _union():
+    live = getattr(_engine, 'live', None)
+    if live is None:
+        return None
+    U = getattr(live, 'union', None)
+    make = getattr(live, 'union_make', None)
+    if U is None and make is not None:
+        live.union_make = None
+        U = live.union = make()
+        import gc
+        gc.collect()
+        gc.freeze()
+    return U
+
+def takes_hands():
+    live = getattr(_open(), 'live', None)
+    return getattr(live, 'union', None) is not None or getattr(live, 'union_make', None) is not None
 
 def _read(typed, fixed, context, caps, recent, run, kind=None, enter=False):
     a = _ask(typed, fixed, context or '', caps, recent, run, kind, enter)
@@ -734,7 +920,8 @@ def _read(typed, fixed, context, caps, recent, run, kind=None, enter=False):
     if typed == r.typed and codes == r.codes and (r.at == r.text) and (not r.again) and (ag == r.ag):
         return r.shown
     again, r.again = (r.again, False)
-    _retype_seen(r, typed, context or '')
+    if not getattr(r, 'marked', False):
+        _retype_seen(r, typed, context or '')
     lk, lt, j = _lead(r)
     lv = getattr(_engine, 'live', None)
     if lv is not None and hasattr(lv, 'set_against'):
@@ -742,19 +929,23 @@ def _read(typed, fixed, context, caps, recent, run, kind=None, enter=False):
     if not enter and (not again) and hasattr(_engine, 'late'):
         _engine.late(lk, lt, codes)
     if lv is not None and (getattr(lv, 'taus', None) is not None or _ctx_timing()):
-        lv.taus = _line_taus(r, len(r.keys) + len(codes)) if _ctx_timing() else None
+        lv.taus = _line_taus(r, list(lk) + list(codes)) if _ctx_timing() else None
     text = _engine.read(lk, lt, codes)
     if j:
         r.keys[j:] = lk
     if text is None:
         return None
     r.two = r.two or len(words(text)) != len(words(typed))
-    po = _person()
-    if RETYPE or po is not None:
+    po = _person() if not getattr(r, 'marked', False) else None
+    if getattr(r, 'marked', False):
+        pass
+    elif RETYPE or po is not None:
         r.full = list(r.keys) + list(codes)
         r.rt.after(r.text + text)
     elif _sc is not None:
         r.rt.after(r.text + text)
+    if _words is not None and (not getattr(r, 'marked', False)):
+        _words_do(lambda: r.rt.see(r.text + text))
     if po is not None:
         try:
             _online_words(po, r)
@@ -817,10 +1008,17 @@ def _anew_after_error(fn):
     return read
 
 @_anew_after_error
-def decode(typed, fixed=None, slips=False, live=False, recent=None, exact_shift=None, run=None, context='', context_kind=None, context_app=None, caps=None, split=False, key_t=None, mark_slips=False, against=None):
-    global _sc_t, _sc_idle, _sc_done, _sc_in, _against
+def decode(typed, fixed=None, slips=False, live=False, recent=None, exact_shift=None, run=None, context='', context_kind=None, context_app=None, caps=None, split=False, key_t=None, mark_slips=False, against=None, hands=None, pause_line=False, pause_shown=False):
+    global _sc_t, _sc_idle, _sc_done, _sc_in, _against, _hands, _pause_line
     _sc_in = True
     _against = against
+    _hands = hands or None
+    _pause_line = pause_line is True
+    lv = getattr(_engine, 'live', None)
+    if pause_shown is True and getattr(lv, 'offered', None):
+        lv._at_space = lv.offered
+    if lv is not None and getattr(lv, 'offered', None):
+        lv.offered = None
     if _po_due:
         _online_refresh()
     if _slips() is not None:
@@ -843,6 +1041,7 @@ def decode(typed, fixed=None, slips=False, live=False, recent=None, exact_shift=
 def ready(recent=None, run=None, context_kind=None, context_app=None, context=''):
     if not (ours(context_kind, True) and hasattr(_engine, 'ready')):
         return
+    _set_marks(None)
     if _run is not None and run == _run[0] and (_run[1].typed or (_run[1].text and _run[1].ready_for is None)):
         return
     r = _run[1] if _run is not None and run == _run[0] else None
@@ -890,9 +1089,10 @@ def _decode(typed, fixed, slips, live, recent, exact_shift, run, context, contex
     return typed
 
 @_anew_after_error
-def alternatives(typed, start, end, n=6, fixed=None, slips=False, live=False, recent=None, exact_shift=None, run=None, context='', context_kind=None, context_app=None, caps=None, mark_slips=False, against=None):
-    global _against
+def alternatives(typed, start, end, n=6, fixed=None, slips=False, live=False, recent=None, exact_shift=None, run=None, context='', context_kind=None, context_app=None, caps=None, mark_slips=False, against=None, hands=None):
+    global _against, _hands
     _against = against
+    _hands = hands or None
     _marks(mark_slips)
     out = []
     if typed and ours(context_kind, exact_shift):
@@ -919,9 +1119,10 @@ def alternatives(typed, start, end, n=6, fixed=None, slips=False, live=False, re
     return out[:n]
 
 @_anew_after_error
-def next_lines(typed, shown, fixed=None, slips=False, live=False, recent=None, exact_shift=None, run=None, context='', context_kind=None, context_app=None, caps=None, split=False, mark_slips=False, against=None):
-    global _against
+def next_lines(typed, shown, fixed=None, slips=False, live=False, recent=None, exact_shift=None, run=None, context='', context_kind=None, context_app=None, caps=None, split=False, mark_slips=False, against=None, hands=None):
+    global _against, _hands
     _against = against
+    _hands = hands or None
     _marks(mark_slips)
     if not typed or not ours(context_kind, exact_shift):
         return []
@@ -965,6 +1166,13 @@ def set_waiting(fn):
         return
     LV.WAITING = fn
 
+def after_sleep():
+    if _engine is None or os.environ.get('HOMEROW_SENT_WARM', '1') in ('', '0'):
+        return
+    warm = getattr(_engine, 'warm', None)
+    if warm is not None:
+        warm()
+
 def idle():
     global _sc_idle
     _sc_idle = True
@@ -972,6 +1180,12 @@ def idle():
         _online_refresh()
     if _sc is not None:
         _sc.save()
+    if _keeper is not None and _keeper.due:
+        _keeper.cap()
+        return True
+    if _words is not None and _words.waits():
+        _words_do(_words.step)
+        return True
     if _engine is None:
         return False
     if _times.idle(_engine.idle) if _times is not None else _engine.idle():
@@ -994,6 +1208,17 @@ def learn(text, corrected=None, ended=True):
     at = getattr(_engine, 'place', None)
     REC.add(text, corrected, ended, next((k for k, p in getattr(_engine, 'places', {}).items() if p is at), None))
     return []
+
+def _kind_now():
+    kind = _run[1].kind if _run is not None else None
+    if kind == 'address':
+        return kind
+    from homerow.kinds import source_of
+    of = source_of(kind, _app)
+    return None if of == 'search' and kind is None else of
+
+def learn_file():
+    return _keeper is not None
 
 def forget():
     global _run, _recent

@@ -4,6 +4,7 @@
 import argparse
 import bisect
 import copy
+import gc
 import importlib
 import inspect
 import json
@@ -17,18 +18,13 @@ def _read_settings():
     path = os.environ.get('HOMEROW_SETTINGS') or os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), 'settings.env')
     try:
         with open(path, encoding='utf-8') as f:
-            lines = f.read(1 << 16).splitlines()
+            lines = f.read().splitlines()
     except (OSError, ValueError):
         return {}
-    applied, hand = ({}, False)
+    applied = {}
     for line in lines:
         name, eq, value = line.strip().partition('=')
         name = name.strip()
-        if eq and name == 'HOMEROW_HAND':
-            if not hand:
-                sys.stderr.write("homerow: HOMEROW_HAND in the settings file is not read: the hand is the app's own setting, given in the environment\n")
-            hand = True
-            continue
         if eq and re.fullmatch('HOMEROW_[A-Z0-9_]+', name) and (name not in ('HOMEROW_SETTINGS', 'HOMEROW_ROOT')) and (name not in os.environ):
             os.environ[name] = applied[name] = value.strip()
     return applied
@@ -46,6 +42,20 @@ FILES_MAX, FILE_NAME_CHARS = (200, 255)
 PRELOAD = os.environ.get('HOMEROW_PRELOAD', '1') not in ('', '0')
 PAUSE_WORD = os.environ.get('HOMEROW_SENT_PAUSE', '0') not in ('', '0')
 POLL_MS = float(os.environ.get('HOMEROW_SENT_POLL_MS', '0') or 0)
+
+class Slept:
+    GAP = 30.0
+
+    def __init__(self, wall=time.time, mono=time.monotonic):
+        self.wall, self.mono = (wall, mono)
+        self.at = (wall(), mono())
+
+    def look(self):
+        w, m = (self.wall(), self.mono())
+        (w0, m0), self.at = (self.at, (w, m))
+        return w - w0 - (m - m0) > self.GAP
+SLEEP_LOOK_S = 2.0
+SLEPT = Slept()
 ENTER_AS_SHOWN = os.environ.get('HOMEROW_ENTER_AS_SHOWN', '0') not in ('', '0')
 RUN_NEXT = os.environ.get('HOMEROW_RUN_NEXT', '') not in ('', '0')
 RUN_NEXT_MAX = max(1, int(os.environ.get('HOMEROW_RUN_NEXT_MAX') or 6))
@@ -57,8 +67,11 @@ if ROOT not in sys.path:
 from homerow import split as SPL
 from homerow.keymap import CANDIDATES, COLUMNS, HOME_KEYS, KEY_OF, SHIFTED, encode
 from homerow import keymap as _keymap
+from homerow import hands as _hands
 PUT_IN = frozenset("'") if getattr(_keymap, 'HAND', '') else frozenset()
-SHIFT_OF = {base: s for s, base in SHIFTED.items()}
+ONE_HAND = getattr(_keymap, 'HAND', '') in ('left', 'right') and _keymap.HAND_ROWS == 'all'
+from homerow import handrun as HR
+SHIFT_OF = {base: s for s, base in _hands.SHIFTED.items()}
 UNSHIFTED = {k: ''.join((c for c in cands if not (c.isupper() or c in SHIFTED))) for k, cands in CANDIDATES.items()}
 SHIFT_SET = {k: ''.join((c for c in cands if c.isupper() or c in SHIFTED)) for k, cands in CANDIDATES.items()}
 
@@ -67,6 +80,9 @@ def unshifted(c):
         return SHIFTED[c]
     low = c.lower()
     return low if len(low) == 1 else c
+
+def by_shift(c):
+    return c in _hands.SHIFTED or c != unshifted(c)
 
 def with_unshifted(typed, fixed):
     out = dict(fixed)
@@ -170,7 +186,7 @@ def shift_first(fixed_w, exact, key=None):
     if not exact or len(fixed_w) != 1:
         return False
     a = fixed_w.get(0)
-    return a is not None and (len(a) > 1 or (key is not None and a == SHIFT_SET.get(key))) and all((c != unshifted(c) for c in a))
+    return a is not None and (len(a) > 1 or (key is not None and a == SHIFT_SET.get(key))) and all(map(by_shift, a))
 
 def hand_line():
     hand = getattr(_keymap, 'HAND', '') or ''
@@ -188,13 +204,13 @@ def is_mark(a):
     return len(a) == 1 and a == unshifted(a) and (not a.isalnum())
 
 def kept_entry(a, marks=False):
-    return all((c != unshifted(c) for c in a)) or (marks and is_mark(a))
+    return all(map(by_shift, a)) or (marks and is_mark(a))
 
 def shift_slip(typed_w, text_w, fixed_w, continues, marks=False):
     n, m, most = (len(typed_w), len(text_w), SLIP_MAX_DISTANCE)
     if not fixed_w or continues or n > SLIP_MAX_KEYS or (abs(m - n) > SLIP_MAX_LENGTH) or (not all((kept_entry(a, marks) for a in fixed_w.values()))) or (len(fixed_w) == n and all((len(a) == 1 for a in fixed_w.values()))) or (not all((c in KEY_OF or c in typed_w for c in text_w))):
         return False
-    lone = marks and len(fixed_w) > 1 and (len(fixed_w.get(0, '')) > 1) and all((c != unshifted(c) for c in fixed_w[0])) and all((is_mark(a) for i, a in fixed_w.items() if i)) and (text_w[0] != unshifted(text_w[0]))
+    lone = marks and len(fixed_w) > 1 and (len(fixed_w.get(0, '')) > 1 or (ONE_HAND and fixed_w.get(0) == SHIFT_SET.get(typed_w[0]))) and all(map(by_shift, fixed_w[0])) and all((is_mark(a) for i, a in fixed_w.items() if i)) and (text_w[0] != unshifted(text_w[0]))
     if lone:
         fixed_w = {i: a for i, a in fixed_w.items() if i}
     keys = encode(text_w)
@@ -279,7 +295,14 @@ UP = str.maketrans('abcdefghijklmnopqrstuvwxyz', 'ABCDEFGHIJKLMNOPQRSTUVWXYZ')
 LOW = str.maketrans('ABCDEFGHIJKLMNOPQRSTUVWXYZ', 'abcdefghijklmnopqrstuvwxyz')
 
 def caps_set(k):
-    return {c.upper() for c in COLUMNS[k]}
+    return {c.upper() for c in UNSHIFTED[k]}
+
+def caps_both(fixed, caps, columns, full):
+    for i in caps or ():
+        sent = {c.upper() for c in columns(i)}
+        if set(fixed.get(i, '')) == sent != full(i):
+            fixed[i] += ''.join(sorted(full(i) - sent))
+    return fixed
 
 def uncapped(r, shade=None):
     ctx = r.context
@@ -389,14 +412,25 @@ class Request:
         app = req.get('context_app')
         self.context_app = app if isinstance(app, str) else None
         self.caps = caps_positions(req.get('caps'), typed)
+        caps_both(self.fixed, self.caps, lambda i: COLUMNS[typed[i]], lambda i: caps_set(typed[i]))
         self.caps_slips = bool(req.get('caps_slips'))
         self.against = against_spans(req.get('against'), typed)
+        self.pause_line, self.pause_shown = (req.get('pause_line') is True, req.get('pause_shown') is True)
         t = req.get('key_t')
         self.key_t = float(t) if isinstance(t, (int, float)) and (not isinstance(t, bool)) else None
         self.run = run
         self.recent = recent
         self.continues = bool(context) and (not context[-1].isspace()) and (typed[:1] not in ('', ' ', '\n'))
+        self.marks = self.T = self.M = None
+        rs = HR.runs(req.get('hands'), typed)
+        if rs:
+            self.marks, self.M = (HR.marks(rs), HR.maps())
+            self.T = self.M.to_names(typed, self.marks)
+            self.fixed = HR.parse_fixed(req.get('fixed'), self.T, self.M)
+            self.caps = HR.caps_positions(req.get('caps'), self.T, self.M)
+            caps_both(self.fixed, self.caps, lambda i: self.M.COLUMNS[self.T[i]], lambda i: HR.caps_set(self.T[i], self.M))
 AGAINST_MAX = 16
+FROZEN_PROBE = 60
 
 def against_spans(against, typed):
     if not isinstance(against, list):
@@ -420,6 +454,9 @@ def _params(fn):
     return frozenset((p.name for p in inspect.signature(fn).parameters.values() if p.kind in (p.POSITIONAL_OR_KEYWORD, p.KEYWORD_ONLY)))
 
 class Decoder:
+    line = None
+    off = 0
+    seen = None
 
     def __init__(self, name):
         self.name = name
@@ -437,6 +474,40 @@ class Decoder:
         self._recent = None
         self.shade = None
         self.last = None
+
+    def whole_word(self, req):
+        typed, ctx, at = (req.get('typed'), req.get('context'), self.line)
+        if not (isinstance(typed, str) and isinstance(ctx, str) and ctx and typed and (ctx[-1] not in ' \n') and (typed[0] not in ' \n') and (at is not None) and (at[0] == req.get('run'))):
+            return (req, 0, '')
+        n = next((i for i, c in enumerate(typed) if c in ' \n'), 0)
+        old, end = (at[1] + at[2], ctx[-FROZEN_PROBE:])
+        i = old.find(end, max(0, len(at[1]) - len(end)))
+        j = i + len(end)
+        rest = old[j:j + n]
+        if not n or i < 0 or len(rest) < n or (' ' in rest) or ('\n' in rest) or (old[j + n:j + n + 1] not in (' ', '\n')):
+            return (req, 0, '')
+        q = dict(req, typed=typed[n:], context=ctx + rest)
+        try:
+            if isinstance(req.get('fixed'), dict):
+                q['fixed'] = {str(int(k) - n): v for k, v in req['fixed'].items() if int(k) >= n}
+            if isinstance(req.get('caps'), list):
+                q['caps'] = [k - n for k in req['caps'] if k >= n]
+            for name in ('against', 'hands'):
+                if isinstance(req.get(name), list):
+                    q[name] = [[max(0, x[0] - n), x[1] - n] + list(x[2:]) for x in req[name] if x[1] > n and (name == 'hands' or x[0] >= n)]
+            if isinstance(req.get('pinned'), list):
+                q['pinned'] = [[x[0] - n, x[1] - n] for x in req['pinned'] if x[0] >= n]
+            if 'shown' in req:
+                if not req['shown'].startswith(rest):
+                    return (req, 0, '')
+                q['shown'] = req['shown'][n:]
+            if 'start' in req:
+                if int(req['start']) < n:
+                    return (req, 0, '')
+                q['start'], q['end'] = (int(req['start']) - n, int(req['end']) - n)
+        except (TypeError, ValueError, IndexError, AttributeError):
+            return (req, 0, '')
+        return (q, n, rest)
 
     def recent(self, recent):
         if recent is None:
@@ -495,9 +566,14 @@ class Decoder:
             kw['caps'] = list(r.caps)
         if r.against is not None and 'against' in params:
             kw['against'] = list(r.against)
+        if r.marks and 'hands' in params:
+            kw['hands'] = dict(r.marks)
         fixed = r.fixed
         if r.exact_shift == MARK_SLIPS and 'mark_slips' in params:
             kw['mark_slips'] = True
+        for k in ('pause_line', 'pause_shown'):
+            if getattr(r, k, False) and k in params:
+                kw[k] = True
         if r.exact_shift:
             if 'exact_shift' in params:
                 kw['exact_shift'] = True
@@ -543,6 +619,8 @@ class Decoder:
         return out
 
     def decode(self, r):
+        if r.marks:
+            return self._decode_marked(r)
         if not r.typed:
             if hasattr(self.mod, 'ready'):
                 fn = self.mod.ready
@@ -566,10 +644,35 @@ class Decoder:
             return check(r.typed, self._raw(r, True), r.fixed, True, r.continues, lambda: self._raw(r, False), exact=r.exact_shift, split=r.split)
         return check(r.typed, self._raw(r, False), r.fixed, False, r.continues, exact=r.exact_shift)
 
+    def _decode_marked(self, r):
+        M, T = (r.M, r.T)
+        u, U, W = HR.uncapped(r, self.shade, M, T)
+        self.last = (r, U, W)
+        if u is r:
+            if self.shade is not None and self.shade[0] != r.run:
+                self.shade = None
+            return M.back(self._decode_m(r, r.slips))
+        text = HR.check(T, HR.recase(T, self._decode_m(u, u.slips), U, W, UP, M), r.fixed, r.slips, r.continues, M, lambda: HR.recase(T, self._raw(u, False), U, W, UP, M), r.exact_shift, r.split, lambda a, b: HR.caps_free(r, a, b, M, T))
+        text = M.back(text)
+        self.shade = (r.run, r.context + text, u.context + M.back(HR.recase(T, text, U, W, LOW, M)))
+        return text
+
+    def _decode_m(self, r, slips):
+        M, T = (r.M, r.T)
+        if slips:
+            return HR.check(T, self._raw(r, True), r.fixed, True, r.continues, M, lambda: self._raw(r, False), exact=r.exact_shift, split=r.split)
+        return HR.check(T, self._raw(r, False), r.fixed, False, r.continues, M, exact=r.exact_shift)
+
     def capped(self, w):
         r, U, W = self.last or (None, (), ())
         if not w or not U:
             return w
+        if r.marks:
+            a, b, x = w
+            M, T = (r.M, r.T)
+            x = HR.recase(T[a:b], x, U, W, UP, M, a)
+            ok = HR.caps_free(r, a, b, M, T) or HR.word_ok(T[a:b], x, _local(r.fixed, a, b), r.slips, r.continues and a == 0, r.exact_shift, r.split, M)
+            return [a, b, M.back(x)] if ok else []
         a, b, x = w
         x = recase(r.typed[a:b], x, U, W, UP, a)
         ok = caps_free(r, a, b) or word_ok(r.typed[a:b], x, _local(r.fixed, a, b), r.slips, r.continues and a == 0, r.exact_shift, r.split)
@@ -580,6 +683,12 @@ class Decoder:
         if fn is None:
             return None
         params = _params(fn)
+        if r.marks:
+            M, T = (r.M, r.T)
+            u, U, W = HR.uncapped(r, self.shade, M, T)
+            typed, fixed, _, kw = self._frame(u, params, r.slips)
+            out = self._call(fn, params, typed, fixed, kw, HR.recase(T, shown, U, W, LOW, M))
+            return [(g, [(a, b, M.back(HR.recase(T[a:b], x, U, W, UP, M, a))) for a, b, x in ws]) for g, ws in out] if U and out else out
         u, U, W = uncapped(r, self.shade)
         typed, fixed, _, kw = self._frame(u, params, r.slips)
         out = self._call(fn, params, typed, fixed, kw, recase(r.typed, shown, U, W, LOW))
@@ -589,6 +698,8 @@ class Decoder:
         start, end = (max(0, start), min(len(r.typed), end))
         if end <= start or n <= 0:
             return []
+        if r.marks:
+            return [r.M.back(x) for x in self._alternatives_marked(r, start, end, n)]
         word = next((j for j, (a, w, sp) in enumerate(tokens(r.typed)) if not sp and a == start and (a + len(w) == end)), None)
         tw = r.typed[start:end]
         fw = _local(r.fixed, start, end)
@@ -635,6 +746,56 @@ class Decoder:
             out.append(held(tw, tw, fw, r.exact_shift))
         return out[:n]
 
+def _alternatives_marked(self, r, start, end, n):
+    M, T = (r.M, r.T)
+    word = next((j for j, (a, w, sp) in enumerate(tokens(r.typed)) if not sp and a == start and (a + len(w) == end)), None)
+    tw = T[start:end]
+    fw = _local(r.fixed, start, end)
+    slips = r.slips and word is not None
+    out = []
+    if word is not None:
+        toks = tokens(self.decode(r))
+        if r.split:
+            toks = HR.paired(tokens(T), toks, M)
+        if word < len(toks):
+            out.append(toks[word][1])
+    found = []
+    u, U, W = HR.uncapped(r, self.shade, M, T)
+    if self.alt is not None:
+        text, fixed, window, kw = self._frame(u, self.alt_params, slips)
+        off = len(window)
+        try:
+            found = self._call(self.alt, self.alt_params, text, fixed, kw, start + off, end + off, n + 1)
+        except Exception:
+            if not out:
+                raise
+    elif word is None:
+        found = [self.decode(r)[start:end]]
+    continues = r.continues and start == 0
+    fu, free = (_local(u.fixed, start, end), word is not None and HR.caps_free(r, start, end, M, T))
+    for x in found:
+        if not isinstance(x, str):
+            continue
+        if U:
+            if not HR.word_ok(tw, x, fu, slips, continues, r.exact_shift, r.split, M):
+                if len(x) != len(tw):
+                    continue
+                x = HR.held(tw, x, fu, r.exact_shift, M)
+            x = HR.recase(tw, x, U, W, UP, M, start)
+        if not free and (not HR.word_ok(tw, x, fw, slips, continues, r.exact_shift, r.split, M)):
+            if len(x) != len(tw):
+                continue
+            x = HR.held(tw, x, fw, r.exact_shift, M)
+        x = M.back(x)
+        if x not in out:
+            out.append(x)
+            if len(out) >= n:
+                break
+    if not out:
+        out.append(M.back(HR.held(tw, tw, fw, r.exact_shift, M)))
+    return out[:n]
+Decoder._alternatives_marked = _alternatives_marked
+
 def reads_caps(dec):
     fn = getattr(dec.mod, 'reads_caps', None)
     try:
@@ -645,17 +806,58 @@ def reads_caps(dec):
 def answer(dec, req):
     return respond(dec, req)[0]
 
+def takes_hands(dec):
+    f = getattr(getattr(dec, 'mod', None), 'takes_hands', None)
+    if f is None or 'hands' not in _params(dec.mod.decode) or getattr(_keymap, 'HAND', ''):
+        return False
+    try:
+        return bool(f())
+    except Exception:
+        return False
+
+def _runs_in(req, n):
+    h = req.get('hands')
+    if not h:
+        return {}
+    return {'hands': [[s, min(e, n), x] for s, e, x in h if s < n]}
+
 def launcher_end(r):
     return (ENTER_AS_SHOWN or r.context_kind == 'launcher') and r.typed.endswith('\n')
 
 def respond(dec, req, finals=None, t0=None):
+    op, whole = (req.get('op'), getattr(dec, 'whole_word', None))
+    dec.seen = None
+    if whole is None or op not in ('decode', 'alternatives', 'run_next') or (not isinstance(req.get('typed'), str)):
+        return _respond(dec, req)
+    dec.sites(req)
+    q, n, rest = whole(req)
+    out, done = _respond(dec, q)
+    if n:
+        dec.seen, out = ((q, out), dict(out))
+        if 'text' in out:
+            out['text'] = rest + out['text']
+        if out.get('changes'):
+            out['changes'] = [dict(c, start=c['start'] + n, end=c['end'] + n, words=[[a + n, b + n, x] for a, b, x in c['words']]) for c in out['changes']]
+    if op == 'decode':
+        dec.off = n
+        dec.line = (req.get('run'), req.get('context') or '', out['text']) if isinstance(out.get('text'), str) else None
+    return (out, done)
+
+def _respond(dec, req):
     op = req.get('op')
     rid = req.get('id')
     t = time.perf_counter()
+    if 'hands' in req and isinstance(req.get('typed'), str):
+        try:
+            HR.runs(req.get('hands'), req['typed'])
+        except HR.BadHands as e:
+            return ({'id': rid, 'error': 'hands: %s' % e}, None)
+        if req.get('hands') and (not takes_hands(dec)):
+            return ({'id': rid, 'error': 'hands: this decoder does not take them'}, None)
     if op == 'decode':
         r = dec.request(req)
         if launcher_end(r):
-            text = dec.decode(dec.request(dict(req, typed=r.typed[:-1])))
+            text = dec.decode(dec.request(dict(req, typed=r.typed[:-1], **_runs_in(req, len(r.typed) - 1))))
             if isinstance(text, str):
                 text += '\n'
         else:
@@ -726,6 +928,14 @@ def learn_args(req):
         out.append(i if shown is None else (i, shown))
     return (text, out, req.get('ended', True) is not False)
 
+def _free(r, a, b):
+    return caps_free(r, a, b) if not r.marks else HR.caps_free(r, a, b, r.M, r.T)
+
+def _ok(r, a, b, x):
+    if not r.marks:
+        return word_ok(r.typed[a:b], x, _local(r.fixed, a, b), r.slips, False, r.exact_shift)
+    return HR.word_ok(r.T[a:b], x, _local(r.fixed, a, b), r.slips, False, r.exact_shift, False, r.M)
+
 def run_next_reply(dec, req, finals=None):
     rid = req.get('id')
     r = dec.request(req)
@@ -734,7 +944,7 @@ def run_next_reply(dec, req, finals=None):
         raise TypeError
     tt, st = (tokens(r.typed), tokens(shown_text))
     if r.split:
-        st = paired(tt, st)
+        st = paired(tt, st) if not r.marks else HR.paired(tokens(r.T), st, r.M)
     if not same_spaces(tt, st):
         raise ValueError
     pinned = set()
@@ -745,7 +955,7 @@ def run_next_reply(dec, req, finals=None):
     n = max(1, min(RUN_NEXT_MAX, n)) if isinstance(n, int) and (not isinstance(n, bool)) else RUN_NEXT_MAX
     changes = []
     for gap, ws in dec.next_lines(r, shown_text) or ():
-        if len(changes) < n and all(((a, b) not in pinned and (not (r.continues and a == 0)) and (' ' not in x) and (caps_free(r, a, b) or word_ok(r.typed[a:b], x, _local(r.fixed, a, b), r.slips, False, r.exact_shift)) for a, b, x in ws)):
+        if len(changes) < n and all(((a, b) not in pinned and (not (r.continues and a == 0)) and (' ' not in x) and (_free(r, a, b) or _ok(r, a, b, x)) for a, b, x in ws)):
             changes.append({'start': ws[0][0], 'end': ws[0][1], 'text': ws[0][2], 'gap': round(gap, 3), 'words': [list(x) for x in ws]})
     return {'id': rid, 'changes': changes}
 
@@ -759,7 +969,10 @@ def serve(dec, proto, fd=0, finals=None):
     eof = False
     idle = getattr(dec.mod, 'idle', None)
     paused = getattr(dec.mod, 'pause', None) if idle is not None and PAUSE_WORD else None
+    pline = getattr(dec.mod, 'pause_line', None) if paused is not None else None
+    lasked, llen = (None, 0)
     asked = None
+    was = None
     tell = getattr(dec.mod, 'set_waiting', None) if idle is not None else None
     if tell is not None:
         try:
@@ -783,28 +996,55 @@ def serve(dec, proto, fd=0, finals=None):
                         w = []
                     if w is not None:
                         if w and (not select.select([fd], [], [], 0)[0]):
-                            proto.write(json.dumps({'id': asked, 'final': True, 'pause': True, 'words': [w]}) + '\n')
+                            n = getattr(dec, 'off', 0)
+                            proto.write(json.dumps({'id': asked, 'final': True, 'pause': True, 'words': [[w[0] + n, w[1] + n, w[2]]]}) + '\n')
                             proto.flush()
-                        asked = None
+                        asked, lasked = (None, asked if pline is not None else None)
+                if lasked is not None:
+                    try:
+                        w = pline()
+                    except Exception:
+                        w = []
+                    if w is not None:
+                        n = getattr(dec, 'off', 0)
+                        w = [[a + n, b + n, x] for a, b, x in w]
+                        if (len(w) > 1 or (w and w[0][1] < llen)) and (not select.select([fd], [], [], 0)[0]):
+                            proto.write(json.dumps({'id': lasked, 'final': True, 'pause': True, 'line': True, 'words': w}) + '\n')
+                            proto.flush()
+                        lasked = None
                 if not more:
                     break
-            asked = None
+            was, asked, lasked = (asked, None, None)
         if hold and last is not None:
             between(fd, last)
         try:
             w = wake() if wake is not None else None
         except Exception:
             w = None
-        if w is not None and fd not in select.select([fd, w], [], [])[0]:
-            try:
-                dec.mod.woken()
-            except Exception:
-                pass
+        woke = False
+        while True:
+            ready = select.select([fd] + ([w] if w is not None else []), [], [], SLEEP_LOOK_S)[0]
+            if fd in ready:
+                break
+            if w is not None and w in ready:
+                try:
+                    dec.mod.woken()
+                except Exception:
+                    pass
+                woke = True
+                break
+            if SLEPT.look():
+                try:
+                    getattr(dec.mod, 'after_sleep', lambda: None)()
+                except Exception:
+                    pass
+        if woke:
             continue
         chunk = os.read(fd, 1 << 16)
         if not chunk:
             break
-        t0 = last = time.monotonic()
+        before, t0 = (last, time.monotonic())
+        last = t0
         buf += chunk
         while select.select([fd], [], [], 0)[0]:
             chunk = os.read(fd, 1 << 16)
@@ -823,6 +1063,7 @@ def serve(dec, proto, fd=0, finals=None):
                 req = None
             reqs.append(req if isinstance(req, dict) else {'op': 'bad'})
         last_decode = max((i for i, r in enumerate(reqs) if r.get('op') == 'decode'), default=-1)
+        answered = []
         for i, req in enumerate(reqs):
             if req.get('op') == 'decode' and i < last_decode and (not str(req.get('typed', '')).endswith('\n')):
                 dec.sites(req)
@@ -835,11 +1076,15 @@ def serve(dec, proto, fd=0, finals=None):
                 except Exception as e:
                     reply = {'id': req.get('id'), 'error': type(e).__name__}
             proto.write(json.dumps(reply) + '\n')
+            answered.append(getattr(dec, 'seen', None) or (req, reply) if 'text' in reply or 'changes' in reply else (req, reply))
         proto.flush()
-        if paused is not None:
-            r = reqs[-1] if reqs else {}
+        keys = [(q, a) for q, a in answered if q.get('op') != 'case']
+        if not keys:
+            asked, last = (was, before)
+        elif paused is not None:
+            r, reply = keys[-1] if keys else ({}, {})
             if r.get('op') == 'decode' and r.get('live') and (str(r.get('typed', ''))[-1:] not in ('', ' ', '\n')) and ('text' in reply):
-                asked = r.get('id')
+                asked, llen = (r.get('id'), len(str(r.get('typed', ''))))
 
 def main(argv=None):
     p = argparse.ArgumentParser(prog='homerow.server', description=__doc__.split('\n')[0])
@@ -856,6 +1101,8 @@ def main(argv=None):
         proto.write(json.dumps({'ready': False, 'decoder': name, 'error': type(e).__name__, 'load_ms': round((time.perf_counter() - t) * 1000)}) + '\n')
         proto.flush()
         sys.exit(NOT_READY)
+    gc.collect()
+    gc.freeze()
     load_ms = round((time.perf_counter() - t) * 1000)
     hello = {'ready': True, 'decoder': dec.name, 'load_ms': load_ms, 'fixed': dec.takes_fixed, 'alternatives': dec.alt is not None, 'live': dec.takes_live, 'finals': False, 'learn_file': True}
     if PAUSE_WORD and hasattr(dec.mod, 'pause'):
@@ -871,9 +1118,15 @@ def main(argv=None):
     parts = getattr(getattr(dec.mod, '_engine', None), 'off', None)
     if parts is not None:
         hello['off'] = list(parts)
+    keeps = getattr(dec.mod, 'learn_file', None)
+    if keeps is not None and keeps():
+        hello['learn_file'] = True
+        hello['learn_file_lines'] = int(getattr(getattr(dec.mod, '_engine', None), 'lines_given', 0))
     hand = hand_line()
     if hand is not None:
         hello['hand'] = hand
+    if takes_hands(dec):
+        hello['hands'] = 1
     proto.write(json.dumps(hello) + '\n')
     proto.flush()
     if not args.keep_stderr:
