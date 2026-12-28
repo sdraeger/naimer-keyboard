@@ -284,6 +284,7 @@ class Engine:
     people = None
     hosts = None
     emails = None
+    told = None
     fill = False
     mine = 0
     block = ()
@@ -395,23 +396,29 @@ class Engine:
         self.now = None
         if self.front is None or not hasattr(self.live, 'beside') or self.lt:
             return
-        self.now = (keys, text, codes)
+        self.now, self.near = ((keys, text, codes), getattr(self.live, 'near', None))
         F, P = (self._late(), self.people)
         if P is not None:
-            P.key(self, keys + codes) if F is None else P.line()
-        if F is None:
+            P.key(self, keys + codes)
+        if F is None or (P is not None and (not P.moves(self.live))):
             return
         k = self._keys_there(F)
+        if self.near is not None:
+            self.live.close_keys(k + codes, self.near)
         ok = self.live.move(F, k + codes, self.live.goes_on(self._standing(text)))
         if ok:
             keys[:] = k
             self.using, self.front, self.cur, self.now = (True, len(F.ids), F, None)
+            if P is not None:
+                P.moved(self, k + codes)
             if F is self.rf:
                 self.reply_late += 1
             else:
                 self.above_late += 1
         elif ok is None:
             self.there = None
+        if not ok and self.near is not None:
+            self.live.close_keys(keys + codes, self.near)
 
     def _late(self):
         if self.reply_live:
@@ -455,10 +462,25 @@ class Engine:
 
     def _late_idle(self):
         F = self._late() if self.now is not None else None
-        return F is not None and self.live.beside(F, self._keys_there(F) + self.now[2])
+        if F is None:
+            return False
+        codes = self._keys_there(F) + self.now[2]
+        there = lambda: self.live.beside(F, codes) or (self.people is not None and self.people.carry(self, codes))
+        if self.near is None:
+            return there()
+        taus, self.live.taus = (self.live.taus, self.live.gaps_at(codes, self.near))
+        try:
+            return there()
+        finally:
+            self.live.taus = taus
 
     def line(self, app, kind=None, sites=None):
         self.app = app
+        new = self.told.next() if self.told is not None else None
+        if new is not None or (self.people is not None and self.people.left()):
+            self.front = None
+        if new is not None:
+            self.put_lists(new[0])
         if self.people is not None:
             self.people.line()
         self._hear(app)
@@ -477,6 +499,33 @@ class Engine:
         want, have = (s[0] if s is not None else None, self.cur if self.using else None)
         if want is not have or (want is not None and self.live.fr is not want):
             self.front = None
+
+    def put_lists(self, names):
+        self.named = names is not None
+        lists = [x for x in (names, self.hosts, self.emails) if x is not None]
+        if len(lists) > 1:
+            from homerow.sentence import hosts as HS
+            self.people = HS.Lists(*lists)
+        else:
+            self.people = lists[0] if lists else None
+
+    def holds_names(self):
+        return self.named or self.told.holds()
+
+    def drop_names(self):
+        self.told.drop()
+        self.put_lists(None)
+        if self.people is not None:
+            self.people.line()
+        live = self.live
+        if getattr(live, 'back', None) is not None:
+            live.back.reset()
+        if getattr(live, 'fr', None) is not None and hasattr(live, 'use_front'):
+            live.use_front(live.fr)
+        clear = getattr(getattr(self.tok, 'model', None), '_clear_cache', None)
+        if clear is not None:
+            clear()
+        self.front = None
 
     def _at(self, app, kind=None):
         if not self.places:
@@ -674,6 +723,10 @@ class Engine:
             shown = self._led(text, self.live.keys(keys + codes))
         if not shown.startswith(text):
             keys[:] = self._chars(text)
+            if self.people is not None and (not getattr(self.live, 'joined', False)):
+                if getattr(self.live, 'near', None) is not None:
+                    self.live.close_keys(keys + codes, self.live.near)
+                self.people.again(self, keys + codes)
             shown = self._led(text, self.live.keys(keys + codes))
         return shown[len(text):] if shown.startswith(text) else None
 
@@ -757,6 +810,8 @@ class Engine:
             return True
         if P is not None and P.idle(self, False):
             return True
+        if self.told is not None and self.told.idle():
+            return True
         return self._reply_idle()
 
     def set_custom_words(self, words):
@@ -780,6 +835,8 @@ class Engine:
 
     def warm(self):
         from homerow.keymap import KEY_OF
+        if self.people is not None and self.people.left():
+            return
         self._unlead()
         live, f = (self.live, self.base + self.session)
         if self.using:
@@ -1015,7 +1072,8 @@ def slip_table(S, R, here, scale, cscale, spell):
             stay = _part('slips caught', SY.Stay)
             if stay is not None:
                 cscale, scale = (stay.cover, 1.0)
-        tab = SCT.CtxTab(T, scale=cscale, KEY0=R.KEY0, KNOWN=S.KNOWN, SP=S.SP, timing=gaps is not None and (os.environ['HOMEROW_SENT_SLIPCTX_TIMING'].strip() != 'space' or 'space'), gaps=gaps, which=which, spaces=spaces, stay=stay, sc=os.environ.get('HOMEROW_SENT_SLIPCTX_SC', '').strip() not in ('', '0'), ctx=C)
+        order = _part('close keys', SCT.Order) if gaps is None and (not hand) and (os.environ.get('HOMEROW_SENT_SMASH', '').strip() not in ('', '0')) else None
+        tab = SCT.CtxTab(T, scale=cscale, KEY0=R.KEY0, KNOWN=S.KNOWN, SP=S.SP, timing=gaps is not None and (os.environ['HOMEROW_SENT_SLIPCTX_TIMING'].strip() != 'space' or 'space'), gaps=gaps, which=which, spaces=spaces, stay=stay, sc=os.environ.get('HOMEROW_SENT_SLIPCTX_SC', '').strip() not in ('', '0'), ctx=C, order=order)
         tab.space_scale = scale
     else:
         tab = ST.Tab(T, scale=scale, KEY0=R.KEY0, KNOWN=S.KNOWN, SP=S.SP)
@@ -1164,7 +1222,7 @@ def open_engine():
     cscale = float(os.environ.get('HOMEROW_SENT_SLIPCTX') or 0)
     S.TAB = slip_table(S, R, here, scale, cscale, spell)
     limit = os.environ.get('HOMEROW_SENT_LIMIT', '0.12')
-    live = line_class(L)(w, tok, memory=mem, beam=int(os.environ.get('HOMEROW_SENT_BEAM') or 4), inner=int(os.environ.get('HOMEROW_SENT_INNER') or 16), delta=float(os.environ.get('HOMEROW_SENT_DELTA') or 8.0), slip=slip, rho=float(os.environ.get('HOMEROW_SENT_RHO') or 0.8), cut=float(os.environ.get('HOMEROW_SENT_CUT') or 'inf'), apart=os.environ.get('HOMEROW_SENT_APART', '').strip() not in ('', '0'), lam=float(os.environ.get('HOMEROW_SENT_LAM') or 1.0), limit=float(limit) if limit.strip() else None)
+    live = line_class(L)(w, tok, memory=mem, beam=int(os.environ.get('HOMEROW_SENT_BEAM') or 4), inner=int(os.environ.get('HOMEROW_SENT_INNER') or 16), close=int(os.environ.get('HOMEROW_SENT_INNER_CLOSE') or 0), delta=float(os.environ.get('HOMEROW_SENT_DELTA') or 8.0), slip=slip, rho=float(os.environ.get('HOMEROW_SENT_RHO') or 0.8), cut=float(os.environ.get('HOMEROW_SENT_CUT') or 'inf'), apart=os.environ.get('HOMEROW_SENT_APART', '').strip() not in ('', '0'), lam=float(os.environ.get('HOMEROW_SENT_LAM') or 1.0), limit=float(limit) if limit.strip() else None)
     from homerow.sentence import union as UN
     live.union = None
     live.union_make = (lambda: _part('hand tables', UN.setup, live, here, scale, cscale, spell)) if UN.can_setup(here, scale, cscale) else None
@@ -1250,16 +1308,14 @@ def open_engine():
     e.off = OFF
     e.cap, e.spelled = (cap, spelled)
     _give_back(e, recs, rids, stand, half)
+    if os.environ.get('HOMEROW_SENT_CONTACTS', '').strip():
+        from homerow.sentence import contacts as CT
+        e.told = _part('contacts', CT.told, os.environ['HOMEROW_SENT_CONTACTS'].strip())
     if os.environ.get('HOMEROW_SENT_HOSTS', '').strip() not in ('', '0'):
         from homerow.sentence import hosts as HS
         domains = [d for d in (_part('domains', HS.listed, p) for p in _files('HOMEROW_DOMAINS')) if d is not None]
         e.hosts = _part('hosts', HS.load, os.environ['HOMEROW_SENT_HOSTS'], domains)
-    lists = [x for x in (e.people, e.hosts, e.emails) if x is not None]
-    if len(lists) > 1:
-        from homerow.sentence import hosts as HS
-        e.people = HS.Lists(*lists)
-    elif lists:
-        e.people = lists[0]
+    e.put_lists(None)
     e.given = given
     e.lines_given = len(recs)
     e.reply_live = rlive and reply is not None

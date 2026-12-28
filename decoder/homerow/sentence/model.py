@@ -394,6 +394,8 @@ class Cache:
     fixed = None
     names = ()
     lines, head = ((), None)
+    nk = nv = None
+    apart = True
 
     def __init__(self, w, dev=None, dt=None):
         self.w = w
@@ -415,6 +417,11 @@ class Cache:
         c.pk, c.pv, c.k, c.v = (list(self.pk), list(self.pv), list(self.k), list(self.v))
         c.plen, c.pos, c.line = (list(self.plen), list(self.pos), list(self.line))
         return c
+
+    def share(self, n):
+        self.nk, self.nv = ([a[0, :, :n] for a in self.pk], [a[0, :, :n] for a in self.pv])
+        self.pk, self.pv = ([a[:, :, n:] for a in self.pk], [a[:, :, n:] for a in self.pv])
+        self.plen = [self.plen[0] - n]
 
     def rows(self, keep, ix=None):
         if list(keep) == list(range(len(self.pos))):
@@ -469,6 +476,8 @@ class Cache:
     def step(self, par, toks, carry):
         w, f = (self.w, self.fixed)
         F0 = f.P if f is not None else 0
+        before = ([(f.k, f.v)] if F0 else []) + ([(self.nk, self.nv)] if self.nk is not None else [])
+        F0 += self.nk[0].shape[1] if self.nk is not None else 0
         N, ixl = (len(par), par + carry)
         rows = len(ixl)
         p0l = [self.pos[i] for i in par]
@@ -512,7 +521,8 @@ class Cache:
             bad = mx.concatenate([(mx.arange(P)[None] >= plen[:, None])[gi], mx.logical_not(self.mask[:N])], axis=1)[:, None, None]
         g, h, hd = (w.nkv, w.nh // w.nkv, w.hd)
         mode = w.mode
-        use_g1_fast = (G == 1 and F0 > 0 and mode == 'fast')
+        use_g1_fast = (G == 1 and F0 > 0 and self.nk is None and mode == 'fast')
+        neg_inf = mx.array(-1e4, dtype=w.dt)
         for i in range(w.L):
             p = f'model.layers.{i}.'
             if mode == 'plain':
@@ -550,11 +560,12 @@ class Cache:
                 sp = Q.transpose(0, 2, 1, 3, 4).reshape(G, g, Rm * h, hd) @ self.pk[i].swapaxes(-1, -2)
                 parts.append(sp.reshape(G, g, Rm, h, P).transpose(0, 2, 1, 3, 4)[gi, si])
             parts.append(qs @ ko[:N].swapaxes(-1, -2))
-            s = mx.where(bad, -1e+30, mx.concatenate(parts, axis=-1).astype(mx.float32))
-            if F0:
-                sf = qs.transpose(1, 0, 2, 3).reshape(g, N * h, hd) @ f.k[i].swapaxes(-1, -2)
-                s = mx.concatenate([sf.reshape(g, N, h, F0).transpose(1, 0, 2, 3).astype(mx.float32), s], axis=-1)
-            pr = mx.softmax(s, axis=-1).astype(w.dt)
+            s = mx.where(bad, neg_inf, mx.concatenate(parts, axis=-1))
+            for fk, _ in reversed(before):
+                n = fk[i].shape[1]
+                sf = qs.transpose(1, 0, 2, 3).reshape(g, N * h, hd) @ fk[i].swapaxes(-1, -2)
+                s = mx.concatenate([sf.reshape(g, N, h, n).transpose(1, 0, 2, 3), s], axis=-1)
+            pr = mx.softmax(s, axis=-1, precise=True)
             o = pr[..., F0 + P:] @ vo[:N]
             if P and G == 1:
                 op = pr[..., F0:F0 + P].transpose(1, 0, 2, 3).reshape(1, g, N * h, P) @ self.pv[i]
@@ -563,9 +574,11 @@ class Cache:
                 A = mx.concatenate([pr[..., F0:F0 + P], mx.zeros((1, g, h, P), dtype=pr.dtype)])[grid]
                 op = A.transpose(0, 2, 1, 3, 4).reshape(G, g, Rm * h, P) @ self.pv[i]
                 o = o + op.reshape(G, g, Rm, h, hd).transpose(0, 2, 1, 3, 4)[gi, si]
-            if F0:
-                of = pr[..., :F0].transpose(1, 0, 2, 3).reshape(g, N * h, F0) @ f.v[i]
-                o = o + of.reshape(g, N, h, hd).transpose(1, 0, 2, 3)
+            a = 0
+            for _, fv in before:
+                n = fv[i].shape[1]
+                of = pr[..., a:a + n].transpose(1, 0, 2, 3).reshape(g, N * h, n) @ fv[i]
+                o, a = (o + of.reshape(g, N, h, hd).transpose(1, 0, 2, 3), a + n)
             if mode == 'plain':
                 x = x + w.lin(o.reshape(N, w.nh * hd), p + 'self_attn.o_proj')
                 x = x + w.mlp(w._norm(x, p + 'post_attention_layernorm'), p, i)
@@ -624,8 +637,7 @@ def topk_rows(z, k):
         ix = mx.take_along_axis(ix, mx.argsort(-mx.take_along_axis(z, ix, axis=1), axis=1), axis=1)
     return (mx.take_along_axis(z, ix, axis=1), ix)
 
-
-def look(o, LP, flats, xs=False):
+def look(o, LP, flats, xs=False, places=0):
     n = [len(f[0]) for f in flats]
     if not n or max(n) == 0:
         return [([], [], np.zeros(0, np.float32)) if xs else ([], []) for _ in flats]
@@ -642,6 +654,7 @@ def look(o, LP, flats, xs=False):
     lam = o.lam
     out = []
     off = 0
+    inner_cap = max(o.inner, places)
     for f, m in zip(flats, n):
         x = x_np[off:off + m]
         off += m
@@ -653,7 +666,7 @@ def look(o, LP, flats, xs=False):
         z1 = f[3] + lx
         z2 = f[4] + lx
         kf = min(2 * o.beam, m)
-        ku = min(int(1.5 * o.inner) * (o.beam if o.apart else 1), m)
+        ku = min(int(1.5 * inner_cap) * (o.beam if o.apart else 1), m)
         if kf < m:
             fi = np.argpartition(-z0, kf - 1)[:kf]
             fi = fi[np.argsort(-z0[fi])]

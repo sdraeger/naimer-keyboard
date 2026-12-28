@@ -112,6 +112,7 @@ class Table:
 class Hosts(CT.People):
     HEAD = 'Sites: '
     ONLY = 0
+    SHARE = False
 
     def __init__(self, before=None, public=(), most=MOST, ahead=AHEAD, first=FIRST):
         self.before, self.told, self.nfirst, self.public = (dict(before or {}), {}, first, list(public))
@@ -146,6 +147,9 @@ class Hosts(CT.People):
     def cut(self, k):
         return [k[:i] for i in range(len(k) - 1, 0, -1) if k[i:i + 1] == AFTER]
 
+    def left(self):
+        return False
+
     def count(self, J):
         self.n['site_words'] += 1
         self.n['site_lines'] += not self.have
@@ -166,6 +170,10 @@ class Lists:
         for x in self.lists:
             x.key(e, codes)
 
+    def again(self, e, codes):
+        for x in self.lists:
+            x.again(e, codes)
+
     def seen(self, e, codes):
         return any((x.seen(e, codes) for x in self.lists))
 
@@ -176,6 +184,20 @@ class Lists:
         for x in self.lists:
             w = x.paused(e, w)
         return w
+
+    def left(self):
+        return any((x.left() for x in self.lists))
+
+    def carry(self, e, codes):
+        up = [x for x in self.lists if x.stood or x.there(e.live) is not None]
+        return len(up) == 1 and up[0].carry(e, codes)
+
+    def moves(self, live):
+        return all((x.moves(live) for x in self.lists))
+
+    def moved(self, e, codes):
+        for x in self.lists:
+            x.moved(e, codes)
 
     def report(self):
         out = {}

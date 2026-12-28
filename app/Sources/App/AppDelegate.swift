@@ -23,6 +23,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     static let trustEvery: TimeInterval = 2
     static let defaultIdleUnloadSeconds: TimeInterval = 300
     var onTrustLost: (() -> Void)?
+    private lazy var contacts: ContactNames = {
+        let d = UserDefaults.standard
+        let c = ContactNames(book: ContactBook(), isOn: { d.object(forKey: "contacts") == nil || d.bool(forKey: "contacts") },
+                             wasAnswered: { d.bool(forKey: "contactsAnswered") },
+                             noteAnswered: { d.set($0, forKey: "contactsAnswered"); d.removeObject(forKey: "contactsAsked") },
+                             give: { [weak self] in self?.engine?.giveNames($0) })
+        c.onEvent = { Log.event($0, $1) }
+        return c
+    }()
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         UserDefaults.standard.register(defaults: [
@@ -39,12 +48,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
         let t = DoubleTap({ [weak self] in
             guard let self else { return }
-            self.setOn(!self.isOn)
+            self.choose(!self.isOn)
         }, thrice: { [weak self] in self?.changeKeys() })
         t.start()
         toggle = t
         onTrustLost = { [weak self] in self?.toggle?.start() }
-
+        if Self.chosenOn { startOn() }
         let term = DispatchSource.makeSignalSource(signal: SIGTERM, queue: .main)
         signal(SIGTERM, SIG_IGN)
         term.setEventHandler { [weak self] in self?.quit() }
@@ -81,7 +90,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 statsSummary: SessionStats.shared.summaryLine(), modelTaskStatus: nil) },
             toggleKeyboard: { [weak self] in
                 guard let self else { return }
-                self.setOn(!self.isOn)
+                self.choose(!self.isOn)
             },
             togglePauseFrontApp: { [weak self] in self?.togglePauseFrontApp() },
             unpauseApp: { [weak self] id in self?.unpauseApp(id) },
@@ -143,9 +152,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     private func command(_ cmd: String) -> String {
         switch cmd {
-        case "--on": setOn(true)
-        case "--off": setOn(false)
-        case "--toggle": setOn(!isOn)
+        case "--on": choose(true)
+        case "--off": choose(false)
+        case "--toggle": choose(!isOn)
         case "--unload":
             unloadModel()
             return "off"
@@ -159,9 +168,53 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         case "--request-access":
             Log.event("access-requested")
             return Permission.request() ? "trusted" : "asked"
+        case "--contacts":
+            CFPreferencesAppSynchronize(kCFPreferencesCurrentApplication)
+            lookAtContacts(asking: false)
+            return contacts.state.rawValue
+        case "--request-contacts":
+            CFPreferencesAppSynchronize(kCFPreferencesCurrentApplication)
+            return contacts.request() ? "asked" : contacts.state.rawValue
         default: break
         }
         return isOn ? "on" : "off"
+    }
+
+    static var chosenOn: Bool {
+        let d = UserDefaults.standard
+        return d.object(forKey: "keyboardOn") == nil || d.bool(forKey: "keyboardOn")
+    }
+
+    func choose(_ on: Bool) {
+        UserDefaults.standard.set(on, forKey: "keyboardOn")
+        if !on {
+            waitingForTrust?.invalidate()
+            waitingForTrust = nil
+        }
+        setOn(on)
+        refreshMenuIcon()
+    }
+
+    private func startOn() {
+        if Permission.trusted {
+            setOn(true)
+            return
+        }
+        Log.event("on-at-start-waits-for-trust")
+        waitingForTrust?.invalidate()
+        waitingForTrust = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] t in
+            guard let self, Self.chosenOn, !self.isOn else {
+                t.invalidate()
+                self?.waitingForTrust = nil
+                return
+            }
+            if Permission.trusted {
+                t.invalidate()
+                self.waitingForTrust = nil
+                self.setOn(true)
+            }
+            self.refreshMenuIcon()
+        }
     }
 
     private func setOn(_ on: Bool) {
@@ -186,6 +239,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 guard let self, self.isOn else { return }
                 self.isLoading = !up
                 self.refreshMenuIcon()
+                if up { self.lookAtContacts() }
             }
             e.onTrustLost = { [weak self] in self?.trustLost() }
             e.onHandOff = { [weak self] in
@@ -211,9 +265,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             refreshMenuIcon()
             showToggleBanner(on: true)
             trustWatch = Timer.scheduledTimer(withTimeInterval: Self.trustEvery, repeats: true) { [weak self] _ in
-                guard let self, self.isOn, !Permission.trusted else { return }
-                self.trustLost()
+                guard let self, self.isOn else { return }
+                if Permission.trusted { self.lookAtContacts() } else { self.trustLost() }
             }
+            lookAtContacts()
             Log.event("on")
         } else {
             waitingForTrust?.invalidate()
@@ -701,6 +756,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         quit()
     }
 
+    private func lookAtContacts(asking: Bool = true) {
+        contacts.look(takes: isOn && engine?.takesNames == true, quiet: { [weak self] in asking && self?.engine?.mayAsk == true })
+    }
+
     private func changeKeys() {
         let all = Keys.map.hand != .all
         Keys.keep(all: all)
@@ -709,7 +768,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         keymapPanel.refreshIfVisible()
         Log.event("keys-changed", [("keys", Double(Keys.map.homeKeys.count))])
         Banner.show(all ? "26 keys" : Keys.map.hand == nil ? "10 keys" : "One hand", "Naimer Keyboard", seconds: 1)
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) { [weak self] in self?.setOn(true) }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) { [weak self] in self?.choose(true) }
     }
 
     private func waitForTrust() {

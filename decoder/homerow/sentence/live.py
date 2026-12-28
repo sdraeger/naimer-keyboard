@@ -14,12 +14,12 @@ WAITING = None
 KEEP_SCORES = False
 
 class State:
-    __slots__ = ('pool', 'cache', 'LP', 'tails', 'result', 'disp', 'steps', 'rows', 'voc', 'closed', 'own', 'on', 'after', 'spaced', 'other')
+    __slots__ = ('pool', 'cache', 'LP', 'tails', 'result', 'disp', 'steps', 'rows', 'voc', 'closed', 'own', 'on', 'after', 'spaced', 'other', 'no')
 
     def __init__(self, pool, cache, LP, tails, result=None, disp=None, steps=0, rows=0, voc=None, closed=None, own=None):
         self.pool, self.cache, self.LP, self.tails, self.result = (pool, cache, LP, tails, result)
         self.disp, self.steps, self.rows, self.voc, self.closed = (disp, steps, rows, voc, closed)
-        self.own, self.on, self.after, self.spaced, self.other = (own, None, None, False, None)
+        self.own, self.on, self.after, self.spaced, self.other, self.no = (own, None, None, False, None, None)
 
 def _copy(h):
     return SD.Hyp(h.b, h.text, h.lang, h.keys, h.row, h.path, h.cols, h.word, h.node, h.end, h.ub, h.at, h.ws)
@@ -177,6 +177,7 @@ class Live(SD.Search):
     yields = False
     held = 0
     _idling = False
+    near = None
     taus = None
     space = False
     against = None
@@ -195,8 +196,8 @@ class Live(SD.Search):
     _owed = None
     _cut = False
 
-    def __init__(self, w, tok, memory=None, beam=4, inner=16, delta=8.0, rate=0.01, keep=32, end=2.0, lam=1.0, rho=0.8, same=1, slip=None, few=4, retry=16.0, limit=None, cut=SD.INF, apart=False):
-        SD.Search.__init__(self, tok, w.W['model.embed_tokens.weight'].shape[0], lam=lam, beam=beam, inner=inner, rho=rho, delta=float(delta), same=same, slip=dict(slip) if slip is not None else dict(SD.SLIP, rate=rate), side=1, settle=6, joined=False, few=few, retry=retry, cut=cut, apart=apart)
+    def __init__(self, w, tok, memory=None, beam=4, inner=16, delta=8.0, rate=0.01, keep=32, end=2.0, lam=1.0, rho=0.8, same=1, slip=None, few=4, retry=16.0, limit=None, cut=SD.INF, apart=False, close=0):
+        SD.Search.__init__(self, tok, w.W['model.embed_tokens.weight'].shape[0], lam=lam, beam=beam, inner=inner, rho=rho, delta=float(delta), same=same, slip=dict(slip) if slip is not None else dict(SD.SLIP, rate=rate), side=1, settle=6, joined=False, few=few, retry=retry, cut=cut, apart=apart, close=close)
         self.w, self.dev, self.dt = (w, 'mlx', w.dt)
         self.EOT = first_token(w, tok)
         self.mem, self.lim, self.mix = (memory, None, Mixer())
@@ -301,12 +302,23 @@ class Live(SD.Search):
     def ready(self):
         mx.async_eval(self._root().LP)
 
-    def look(self, LP, flats, xs=False):
-        return look(self, LP, flats, xs)
+    def look(self, LP, flats, xs=False, places=0):
+        return look(self, LP, flats, xs, places)
 
     def _k(self, words):
         k = _key(words)
-        return k if getattr(self, 'hk', None) is None else _marked(k)
+        k = k if getattr(self, 'hk', None) is None else _marked(k)
+        if self.taus and SD.TAB is not None and (getattr(SD.TAB, 'order', None) is not None):
+            k = tuple((e + (t[:len(e[1])],) if t is not None else e for e, t in zip(k, [*self.taus[:len(k)], *[None] * len(k)])))
+        return k
+
+    def close_keys(self, codes, near):
+        self.near, self.taus = (near, Live.gaps_at(codes, near))
+
+    @staticmethod
+    def gaps_at(codes, near):
+        from homerow.sentence.slipctxtab import line_gaps
+        return line_gaps(codes, near, R.KEY0, (SP, NL))
 
     def _list(self, S0, i, sep):
         return self.sites if self.address and i == 0 and (not sep) and (S0 is self.root) and (getattr(self, 'hk', None) is None) else None
@@ -433,7 +445,7 @@ class Live(SD.Search):
                 fl = L.rows(q)
                 if hold is not None and q[0][3] != 3:
                     fl = self._held(q, fl, hold)
-                (fin, unf), = self.look(LP, [fl])
+                (fin, unf), = self.look(LP, [fl], places=L.places())
                 if q[0][3] == 3:
                     result = sorted(((v, q[k][0].text, q[k][0].lang + x, q[k][0].keys) for v, k, t, x, j in fin), reverse=True)
                     read = True
@@ -577,6 +589,14 @@ class Live(SD.Search):
         if self._want is not None:
             self._plan(self._want)
 
+    def _list_from(self, S, key):
+        names = S.cache.names
+        for j in range(len(key) if names else 0):
+            T = self.states.get(key[:j]) if j else self.root
+            if T is not None and (T.cache.names is names or T.cache.names == names):
+                return j
+        return len(key) if names else 0
+
     def _look_back(self):
         B, L = (self.back, self._line)
         if B is None or L is None:
@@ -591,7 +611,7 @@ class Live(SD.Search):
         S = self.states.get(key)
         if S is None:
             return False
-        B.want(S, key, self.pick(S, sep), pinned, over)
+        B.want(S, key, self.pick(S, sep), max(pinned, self._list_from(S, key)), over)
         if B.step():
             return True
         f = B.found()
@@ -664,7 +684,7 @@ class Live(SD.Search):
                 if not qs:
                     break
                 fls, at, own = ([K.rows(q) for K, q in qs], {}, [])
-                for (K, q), fl, (fin, unf, *xa) in zip(qs, fls, self.look(LP, fls, kept is not None)):
+                for (K, q), fl, (fin, unf, *xa) in zip(qs, fls, self.look(LP, fls, kept is not None, max((K.places() for K, _ in qs)))):
                     if kept is not None:
                         wt = q[0][1] if q else None
                         if self._post_full and wt is not None and all((z[1] is wt for z in q)):
@@ -1339,6 +1359,8 @@ class Live(SD.Search):
     def keys(self, codes):
         until = None if self.limit is None or (codes and codes[-1] == NL) else time.monotonic() + self.limit
         self.reads, self._next = (0, None)
+        if self.near is not None:
+            self.close_keys(codes, self.near)
         ws = words_of_keys(codes)
         done = [w for w in ws[:-1] if w != ('', [])]
         sep, cur = ws[-1]
