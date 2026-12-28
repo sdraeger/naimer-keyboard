@@ -162,6 +162,7 @@ final class Typist {
     }
     private var candidatesVisible = false
     private var suppressCandidateEmit = false
+    private var rawFallback: (index: Int, chars: [Character])?
     var hasActiveCandidates: Bool { candidatesVisible }
 
     private var shiftStep: ShiftStep? {
@@ -172,9 +173,19 @@ final class Typist {
     }
 
     private func emitCandidates() {
+        rawFallback = nil
         switch shiftStep {
-        case let .word(_, _, options, index, _)?:
-            let items = options.prefix(5).map { String($0) }
+        case let .word(_, keys, options, index, _)?:
+            let rawChars = keys.map { Keys.ownTyped($0) }
+            let rawText = String(rawChars)
+            var items: [String]
+            if index < 4 && !rawText.isEmpty && !options.prefix(4).contains(rawChars) {
+                items = options.prefix(4).map { String($0) }
+                rawFallback = (items.count, rawChars)
+                items.append("\(rawText) (raw)")
+            } else {
+                items = options.prefix(5).map { String($0) }
+            }
             candidatesVisible = !items.isEmpty
             onCandidates?(items, index < items.count ? index : 0)
         case let .run(index)?:
@@ -209,6 +220,7 @@ final class Typist {
     }
 
     func dismissCandidates() {
+        rawFallback = nil
         guard candidatesVisible else { return }
         candidatesVisible = false
         onCandidates?([], -1)
@@ -218,6 +230,13 @@ final class Typist {
         guard candidatesVisible, idx >= 0 else { return nil }
         switch shiftStep {
         case let .word(r, keys, options, _, alone)?:
+            if let rf = rawFallback, idx == rf.index,
+               r.upperBound <= typed.count, Array(typed[r]) == keys,
+               r.lowerBound >= wall, alone || r.lowerBound >= frozen {
+                dismissCandidates()
+                onCount?("candidate-picked-raw")
+                return choose(r, rf.chars, alone: alone)
+            }
             guard idx < options.count, var c = cycle, c.range == r, c.keys == keys,
                   r.upperBound <= typed.count, Array(typed[r]) == keys,
                   r.lowerBound >= wall, alone || r.lowerBound >= frozen else {

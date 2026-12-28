@@ -86,15 +86,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             snapshot: { [weak self] in self?.snapshot() ?? StatusMenu.Snapshot(
                 isOn: false, isLoading: false, trusted: false, decoderRunning: false,
                 decoderMemoryMB: nil, lastDecodeMs: nil, activeModelName: "Default Model",
-                keymapOpen: false, frontAppId: nil, frontAppName: nil, frontAppPaused: false,
+                keymapOpen: false, frontAppId: nil, frontAppName: nil, frontAppProfile: .standard,
                 statsSummary: SessionStats.shared.summaryLine(), modelTaskStatus: nil) },
             toggleKeyboard: { [weak self] in
                 guard let self else { return }
                 self.choose(!self.isOn)
             },
-            togglePauseFrontApp: { [weak self] in self?.togglePauseFrontApp() },
-            unpauseApp: { [weak self] id in self?.unpauseApp(id) },
-            clearPausedApps: { [weak self] in self?.clearPausedApps() },
+            setFrontAppProfile: { [weak self] profile in self?.setFrontAppProfile(profile) },
+            resetAppProfile: { [weak self] id in self?.resetAppProfile(id) },
+            clearAppProfiles: { [weak self] in self?.clearAppProfiles() },
             requestAccessibility: { [weak self] in self?.openAccessibilitySettings() },
             toggleKeymap: { [weak self] in self?.keymapPanel.toggle() },
             openPracticeDrills: { Self.openPracticeDrills() },
@@ -108,6 +108,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             setToggleBanner: { [weak self] on in self?.setToggleBanner(on) },
             setCandidateBar: { [weak self] on in self?.setCandidateBar(on) },
             setCodePassthrough: { [weak self] on in self?.setCodePassthrough(on) },
+            setAutoHand: { [weak self] on in self?.setEngineBool(key: "autoHand", value: on) },
+            setContacts: { [weak self] on in self?.setContacts(on) },
+            requestContactsAccess: { [weak self] in self?.requestContactsAccess() },
             setLearning: { [weak self] on in self?.setLearning(on) },
             clearLearnedData: { [weak self] in self?.clearLearnedData() },
             resetTodayStats: { [weak self] in self?.resetTodayStats() },
@@ -127,7 +130,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     private func snapshot() -> StatusMenu.Snapshot {
         let memMB = engine?.decoderPid.flatMap { Memory.process($0)?.footprintMB }
-        let pausedSet = Set(UserDefaults.standard.stringArray(forKey: "pausedApps") ?? [])
         let appId = lastExternalApp?.id
         return StatusMenu.Snapshot(
             isOn: isOn,
@@ -140,7 +142,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             keymapOpen: keymapPanel.isVisible,
             frontAppId: appId,
             frontAppName: lastExternalApp?.name,
-            frontAppPaused: appId.map { pausedSet.contains($0) } ?? false,
+            frontAppProfile: Engine.effectiveProfile(for: appId),
             statsSummary: SessionStats.shared.summaryLine(),
             modelTaskStatus: modelTaskStatus
         )
@@ -287,44 +289,72 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
-    // MARK: - Per-App Auto-Pause
+    // MARK: - Per-App Mode Profiles
 
-    private func togglePauseFrontApp() {
+    private func setFrontAppProfile(_ profile: Engine.AppProfile) {
         guard let app = lastExternalApp else { return }
         let d = UserDefaults.standard
+        var profiles = d.dictionary(forKey: "appProfiles") as? [String: String] ?? [:]
         var paused = Set(d.stringArray(forKey: "pausedApps") ?? [])
         var names = d.dictionary(forKey: "pausedAppNames") as? [String: String] ?? [:]
-        if paused.contains(app.id) {
-            paused.remove(app.id)
-            Banner.show("Resumed in \(app.name)", "Naimer Keyboard", seconds: 1.4)
-        } else {
-            paused.insert(app.id)
-            names[app.id] = app.name
-            Banner.show("Paused in \(app.name)", "Naimer Keyboard", seconds: 1.4)
-        }
+        profiles[app.id] = profile.rawValue
+        names[app.id] = app.name
+        if profile == .paused { paused.insert(app.id) } else { paused.remove(app.id) }
+        d.set(profiles, forKey: "appProfiles")
         d.set(Array(paused).sorted(), forKey: "pausedApps")
         d.set(names, forKey: "pausedAppNames")
         d.synchronize()
         engine?.reloadPreferences()
         refreshMenuIcon()
+        let label = profile == .paused ? "Paused" : profile == .code ? "Code & CLI Passthrough" : "Standard (Prose)"
+        Banner.show("\(app.name): \(label)", "Naimer Keyboard", seconds: 1.4)
     }
 
-    private func unpauseApp(_ id: String) {
+    private func resetAppProfile(_ id: String) {
         let d = UserDefaults.standard
+        var profiles = d.dictionary(forKey: "appProfiles") as? [String: String] ?? [:]
         var paused = Set(d.stringArray(forKey: "pausedApps") ?? [])
+        profiles.removeValue(forKey: id)
         paused.remove(id)
+        d.set(profiles, forKey: "appProfiles")
         d.set(Array(paused).sorted(), forKey: "pausedApps")
         d.synchronize()
         engine?.reloadPreferences()
         refreshMenuIcon()
     }
 
-    private func clearPausedApps() {
+    private func clearAppProfiles() {
         let d = UserDefaults.standard
+        d.removeObject(forKey: "appProfiles")
         d.removeObject(forKey: "pausedApps")
         d.synchronize()
         engine?.reloadPreferences()
         refreshMenuIcon()
+    }
+
+    private func setContacts(_ on: Bool) {
+        UserDefaults.standard.set(on, forKey: "contacts")
+        UserDefaults.standard.synchronize()
+        if on {
+            lookAtContacts(asking: true)
+        } else {
+            restartDecoder()
+        }
+    }
+
+    private func requestContactsAccess() {
+        UserDefaults.standard.set(true, forKey: "contacts")
+        UserDefaults.standard.synchronize()
+        if contacts.request() {
+            Banner.show("Contacts access requested", "Approve macOS prompt to decode contact names", seconds: 2.0)
+        } else if contacts.state == .read || contacts.state == .empty {
+            lookAtContacts(asking: false)
+            Banner.show("Contacts access granted", "Contact names are active in decoder", seconds: 1.8)
+        } else {
+            if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Contacts") {
+                NSWorkspace.shared.open(url)
+            }
+        }
     }
 
     // MARK: - Custom Dictionary & Drills

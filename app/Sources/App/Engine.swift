@@ -16,7 +16,14 @@ final class Engine {
     var takesNames: Bool { decoder.takesNames }
     func giveNames(_ names: [String]) { decoder.giveNames(names) }
 
+    enum AppProfile: String {
+        case standard
+        case code
+        case paused
+    }
+
     private var pausedApps: Set<String> = []
+    private var appProfiles: [String: AppProfile] = [:]
     private var codePassthroughOn = true
     private var codeTokenActive = false
     private var codeTokenChars = ""
@@ -33,9 +40,25 @@ final class Engine {
         return FieldWatch.terminals.contains(id) || codeEditors.contains(id) || id.hasPrefix("com.jetbrains.")
     }
 
+    static func effectiveProfile(for bundleId: String?,
+                                 profiles: [String: String]? = nil,
+                                 paused: Set<String>? = nil,
+                                 codePassthrough: Bool? = nil) -> AppProfile {
+        guard let id = bundleId, !id.isEmpty else { return .standard }
+        let d = UserDefaults.standard
+        let profMap = profiles ?? (d.dictionary(forKey: "appProfiles") as? [String: String] ?? [:])
+        if let raw = profMap[id], let p = AppProfile(rawValue: raw) { return p }
+        let pausedSet = paused ?? Set(d.stringArray(forKey: "pausedApps") ?? [])
+        if pausedSet.contains(id) { return .paused }
+        let codeOn = codePassthrough ?? (d.object(forKey: "codePassthrough") == nil || d.bool(forKey: "codePassthrough"))
+        return codeOn && isCodeApp(id) ? .code : .standard
+    }
+
     func reloadPreferences() {
         let d = UserDefaults.standard
         pausedApps = Set(d.stringArray(forKey: "pausedApps") ?? [])
+        let rawProfiles = d.dictionary(forKey: "appProfiles") as? [String: String] ?? [:]
+        appProfiles = rawProfiles.compactMapValues { AppProfile(rawValue: $0) }
         codePassthroughOn = d.object(forKey: "codePassthrough") == nil || d.bool(forKey: "codePassthrough")
         if isPausedApp && typist.isComposing {
             typist.endRun()
@@ -43,10 +66,14 @@ final class Engine {
         }
     }
 
-    var isPausedApp: Bool {
-        guard let app = frontApp else { return false }
-        return pausedApps.contains(app)
+    var currentAppProfile: AppProfile {
+        guard let app = frontApp else { return .standard }
+        if let p = appProfiles[app] { return p }
+        if pausedApps.contains(app) { return .paused }
+        return codePassthroughOn && Self.isCodeApp(app) ? .code : .standard
     }
+
+    var isPausedApp: Bool { currentAppProfile == .paused }
 
     private func resetCodeToken() {
         codeTokenActive = false
@@ -998,7 +1025,7 @@ final class Engine {
     private static func spaceIsDown() -> Bool { CGEventSource.keyState(.combinedSessionState, key: CGKeyCode(Keys.space)) }
 
     private func handleCodeToken(_ k: TapKey) -> TapAction? {
-        guard codePassthroughOn, Self.isCodeApp(frontApp), !field.spotlightShown else {
+        guard currentAppProfile == .code, !field.spotlightShown else {
             resetCodeToken()
             return nil
         }

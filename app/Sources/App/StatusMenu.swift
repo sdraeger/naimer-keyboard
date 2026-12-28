@@ -50,7 +50,8 @@ final class StatusMenu: NSObject, NSMenuDelegate {
         var keymapOpen: Bool
         var frontAppId: String?
         var frontAppName: String?
-        var frontAppPaused: Bool
+        var frontAppProfile: Engine.AppProfile
+        var frontAppPaused: Bool { frontAppProfile == .paused }
         var statsSummary: String
         var modelTaskStatus: String?
     }
@@ -58,9 +59,9 @@ final class StatusMenu: NSObject, NSMenuDelegate {
     struct Actions {
         var snapshot: () -> Snapshot
         var toggleKeyboard: () -> Void
-        var togglePauseFrontApp: () -> Void
-        var unpauseApp: (String) -> Void
-        var clearPausedApps: () -> Void
+        var setFrontAppProfile: (Engine.AppProfile) -> Void
+        var resetAppProfile: (String) -> Void
+        var clearAppProfiles: () -> Void
         var requestAccessibility: () -> Void
         var toggleKeymap: () -> Void
         var openPracticeDrills: () -> Void
@@ -74,6 +75,9 @@ final class StatusMenu: NSObject, NSMenuDelegate {
         var setToggleBanner: (Bool) -> Void
         var setCandidateBar: (Bool) -> Void
         var setCodePassthrough: (Bool) -> Void
+        var setAutoHand: (Bool) -> Void
+        var setContacts: (Bool) -> Void
+        var requestContactsAccess: () -> Void
         var setLearning: (Bool) -> Void
         var clearLearnedData: () -> Void
         var resetTodayStats: () -> Void
@@ -222,16 +226,22 @@ final class StatusMenu: NSObject, NSMenuDelegate {
         menu.addItem(toggle)
 
         if let appName = snap.frontAppName, snap.frontAppId != nil {
-            let pauseItem = makeItem("Disable in \(appName)", action: #selector(onTogglePauseFrontApp))
-            pauseItem.state = snap.frontAppPaused ? .on : .off
-            menu.addItem(pauseItem)
+            let profileLabel: String
+            switch snap.frontAppProfile {
+            case .standard: profileLabel = "Prose"
+            case .code: profileLabel = "Code & CLI"
+            case .paused: profileLabel = "Paused"
+            }
+            let appRoot = NSMenuItem(title: "In \(appName): \(profileLabel)", action: nil, keyEquivalent: "")
+            appRoot.submenu = buildFrontAppProfileMenu(current: snap.frontAppProfile)
+            menu.addItem(appRoot)
         }
 
-        let pausedIds = Self.pausedAppEntries()
-        if !pausedIds.isEmpty {
-            let pausedRoot = NSMenuItem(title: "Paused Apps (\(pausedIds.count))", action: nil, keyEquivalent: "")
-            pausedRoot.submenu = buildPausedAppsMenu(pausedIds)
-            menu.addItem(pausedRoot)
+        let customProfiles = Self.customAppProfileEntries()
+        if !customProfiles.isEmpty {
+            let profRoot = NSMenuItem(title: "App Overrides (\(customProfiles.count))", action: nil, keyEquivalent: "")
+            profRoot.submenu = buildCustomProfilesMenu(customProfiles)
+            menu.addItem(profRoot)
         }
 
         if !snap.trusted {
@@ -303,16 +313,34 @@ final class StatusMenu: NSObject, NSMenuDelegate {
         menu.addItem(quitItem)
     }
 
-    private func buildPausedAppsMenu(_ entries: [(id: String, name: String)]) -> NSMenu {
+    private func buildFrontAppProfileMenu(current: Engine.AppProfile) -> NSMenu {
+        let sub = NSMenu()
+        sub.autoenablesItems = false
+        let items: [(Engine.AppProfile, String)] = [
+            (.standard, "Standard (Prose)"),
+            (.code, "Code & CLI Passthrough"),
+            (.paused, "Paused (Raw Typing)"),
+        ]
+        for (profile, title) in items {
+            let item = makeItem(title, action: #selector(onSelectFrontAppProfile(_:)))
+            item.representedObject = profile.rawValue as NSString
+            item.state = current == profile ? .on : .off
+            sub.addItem(item)
+        }
+        return sub
+    }
+
+    private func buildCustomProfilesMenu(_ entries: [(id: String, name: String, profile: Engine.AppProfile)]) -> NSMenu {
         let sub = NSMenu()
         sub.autoenablesItems = false
         for entry in entries {
-            let item = makeItem("Resume in \(entry.name)", action: #selector(onUnpauseApp(_:)))
+            let tag = entry.profile == .paused ? "Paused" : entry.profile == .code ? "Code & CLI" : "Prose"
+            let item = makeItem("Reset \(entry.name) (\(tag))", action: #selector(onResetAppProfile(_:)))
             item.representedObject = entry.id as NSString
             sub.addItem(item)
         }
         sub.addItem(.separator())
-        sub.addItem(makeItem("Resume All Apps", action: #selector(onClearPausedApps)))
+        sub.addItem(makeItem("Clear All App Overrides", action: #selector(onClearAppProfiles)))
         return sub
     }
 
@@ -424,6 +452,21 @@ final class StatusMenu: NSObject, NSMenuDelegate {
         codeItem.state = codePass ? .on : .off
         sub.addItem(codeItem)
 
+        let autoHand = d.object(forKey: "autoHand") == nil || d.bool(forKey: "autoHand")
+        let autoHandItem = makeItem("Auto-Detect One-Handed Typing", action: #selector(onToggleAutoHand))
+        autoHandItem.state = autoHand ? .on : .off
+        sub.addItem(autoHandItem)
+
+        let contactsOn = d.object(forKey: "contacts") == nil || d.bool(forKey: "contacts")
+        let contactsItem = makeItem("Use Apple Contacts for Names", action: #selector(onToggleContacts))
+        contactsItem.state = contactsOn ? .on : .off
+        sub.addItem(contactsItem)
+
+        if contactsOn {
+            let askContacts = makeItem("Request Contacts Access…", action: #selector(onRequestContacts))
+            sub.addItem(askContacts)
+        }
+
         sub.addItem(.separator())
 
         let learningOn = !FileManager.default.fileExists(atPath: Self.supportDir + "/learning-off")
@@ -511,12 +554,15 @@ final class StatusMenu: NSObject, NSMenuDelegate {
     // MARK: - Actions
 
     @objc private func onToggle() { actions.toggleKeyboard() }
-    @objc private func onTogglePauseFrontApp() { actions.togglePauseFrontApp() }
-    @objc private func onUnpauseApp(_ sender: NSMenuItem) {
-        guard let id = sender.representedObject as? String else { return }
-        actions.unpauseApp(id)
+    @objc private func onSelectFrontAppProfile(_ sender: NSMenuItem) {
+        guard let raw = sender.representedObject as? String, let p = Engine.AppProfile(rawValue: raw) else { return }
+        actions.setFrontAppProfile(p)
     }
-    @objc private func onClearPausedApps() { actions.clearPausedApps() }
+    @objc private func onResetAppProfile(_ sender: NSMenuItem) {
+        guard let id = sender.representedObject as? String else { return }
+        actions.resetAppProfile(id)
+    }
+    @objc private func onClearAppProfiles() { actions.clearAppProfiles() }
     @objc private func onRequestAccessibility() { actions.requestAccessibility() }
     @objc private func onToggleKeymap() { actions.toggleKeymap() }
     @objc private func onOpenDrills() { actions.openPracticeDrills() }
@@ -560,6 +606,17 @@ final class StatusMenu: NSObject, NSMenuDelegate {
         let cur = d.object(forKey: "codePassthrough") == nil || d.bool(forKey: "codePassthrough")
         actions.setCodePassthrough(!cur)
     }
+    @objc private func onToggleAutoHand() {
+        let d = UserDefaults.standard
+        let cur = d.object(forKey: "autoHand") == nil || d.bool(forKey: "autoHand")
+        actions.setAutoHand(!cur)
+    }
+    @objc private func onToggleContacts() {
+        let d = UserDefaults.standard
+        let cur = d.object(forKey: "contacts") == nil || d.bool(forKey: "contacts")
+        actions.setContacts(!cur)
+    }
+    @objc private func onRequestContacts() { actions.requestContactsAccess() }
     @objc private func onToggleLearning() {
         let on = FileManager.default.fileExists(atPath: Self.supportDir + "/learning-off")
         actions.setLearning(on)
@@ -607,11 +664,18 @@ final class StatusMenu: NSObject, NSMenuDelegate {
         return word
     }
 
-    static func pausedAppEntries() -> [(id: String, name: String)] {
+    static func customAppProfileEntries() -> [(id: String, name: String, profile: Engine.AppProfile)] {
         let d = UserDefaults.standard
-        let ids = d.stringArray(forKey: "pausedApps") ?? []
+        var map: [String: Engine.AppProfile] = [:]
+        for id in (d.stringArray(forKey: "pausedApps") ?? []) { map[id] = .paused }
+        for (id, raw) in (d.dictionary(forKey: "appProfiles") as? [String: String] ?? [:]) {
+            if let p = Engine.AppProfile(rawValue: raw) { map[id] = p }
+        }
         let names = d.dictionary(forKey: "pausedAppNames") as? [String: String] ?? [:]
-        return ids.sorted().map { id in (id, names[id] ?? id) }
+        return map.keys.sorted().compactMap { id in
+            guard let p = map[id] else { return nil }
+            return (id, names[id] ?? id, p)
+        }
     }
 
     static func findLocalLlama8Bit() -> String? {
